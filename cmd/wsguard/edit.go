@@ -597,7 +597,7 @@ func (e *editor) addClient() {
 		if e.err != nil {
 			return
 		}
-		e.files[name+".conf"] = clientConf(priv, iface, e.cfg.Token, pin, dns, publicKey(e.cfg.PrivateKey), allowed, endpoint)
+		e.files[name+".conf"] = clientConf(priv, iface, e.cfg.Token, pin, dns, publicKey(e.cfg.PrivateKey), "", allowed, endpoint)
 		e.notes = append(e.notes, fmt.Sprintf("把 %s 安全地传到那台设备。它含有私钥，只能给一台设备用。", filepath.Join(e.dir, name+".conf")))
 	} else {
 		e.notes = append(e.notes, fmt.Sprintf("请确认客户端配置中：Address = %s，[Peer] 的 PublicKey = %s", iface, publicKey(e.cfg.PrivateKey)))

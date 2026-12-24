@@ -77,7 +77,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 ```
 go build ./cmd/wsguard              # 或使用上面的安装脚本
-wsguard init -dir conf              # 交互式生成服务端和客户端的配置
+wsguard init -dir conf              # 交互式生成服务端和客户端的配置，或在客户端导入 clientN.conf
 wsguard config conf/server.conf     # 交互式修改，例如添加客户端
 wsguard gencert vpn.example.com     # 自己写配置，又没有正式证书时
 wsguard up server.conf

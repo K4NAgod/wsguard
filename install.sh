@@ -63,7 +63,12 @@ ask() {
 	printf '%s [%s]: ' "$1" "$2" >/dev/tty
 	# 不用 read：BusyBox 的 read 先用 poll 等待输入，而 "curl | sudo sh" 时 sudo 要等到
 	# 程序真正读终端才开始转发按键，两边会一直互相等待。
-	reply=$(dd bs=4096 count=1 </dev/tty 2>/dev/null) || reply=''
+	# 末尾附上 x 和 dd 的状态，用来区分直接按回车和没有读到任何输入。
+	reply=$(dd bs=4096 count=1 </dev/tty 2>/dev/null; printf 'x%s' $?)
+	case $reply in
+	x[0-9] | x[0-9][0-9] | x[0-9][0-9][0-9]) die "没有从终端读到输入（状态 ${reply#x}）。" ;;
+	esac
+	reply=$(printf %s "${reply%x*}")
 	printf '%s\n' "${reply:-$2}"
 }
 
@@ -308,7 +313,23 @@ install_program() {
 	case $(readlink -f "$(command -v ip || :)" 2>/dev/null) in
 	*busybox*) say '注意：使用全局代理需要完整的 ip 命令，请安装 iproute2（OpenWrt 为 ip-full）。' ;;
 	esac
-	[ -c /dev/net/tun ] || say '注意：没有 /dev/net/tun，隧道无法启动。可尝试 modprobe tun；容器需要由宿主机开放该设备；OpenWrt 需要安装 kmod-tun。'
+	have_tun || say "注意：隧道现在还无法启动。$no_tun"
+}
+
+no_tun='没有 /dev/net/tun，加载 tun 内核模块也没有成功。
+  - 刚升级过内核：重启系统后再试。
+  - 容器（LXC、OpenVZ、Docker）：需要由宿主机或服务商开放 TUN 设备。
+  - OpenWrt：安装 kmod-tun。'
+
+# 有些系统（如 Alpine）不会自动加载 tun 模块。
+have_tun() {
+	[ -c /dev/net/tun ] && return
+	is_root && modprobe tun 2>/dev/null || return 1
+	for i in 1 2 3; do
+		[ -c /dev/net/tun ] && return
+		sleep 1
+	done
+	return 1
 }
 
 has_conf() {
@@ -390,6 +411,7 @@ svc_log() {
 
 # svc_start start|restart：启动，并确认几秒后仍在运行。
 svc_start() {
+	have_tun || say "$no_tun"
 	svc_do "$1" || { svc_log 15; return 1; }
 	sleep 3
 	svc_log 8
@@ -436,6 +458,10 @@ respawn_max=0
 depend() {
 	use net dns
 	after firewall
+}
+
+start_pre() {
+	[ -c /dev/net/tun ] || modprobe tun || :
 }
 EOF
 		;;
@@ -528,6 +554,8 @@ do_service() {
 	[ -n "$init" ] || die "没有找到支持的服务管理器（systemd、OpenRC、procd、SysV）。可手动运行：$bindir/wsguard up 配置文件"
 	has_conf || die "$confdir 中没有配置，请先生成配置。"
 	if [ -e "$unit" ] && ! svc_installed; then die "$unit 已存在，而且不是本脚本创建的，请先处理它。"; fi
+	have_tun || die "$no_tun
+解决后运行：$manager service"
 
 	conf=$(svc_conf)
 	for f in "$confdir"/client.conf "$confdir"/server.conf; do

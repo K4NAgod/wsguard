@@ -38,6 +38,7 @@ func cmdInit(args []string) error {
 		return err
 	}
 	w := &wizard{in: bufio.NewReader(os.Stdin), out: os.Stdout, dir: abs, files: map[string]string{}}
+	w.search = []string{localPath("."), localPath("~/"), abs}
 	return w.run()
 }
 
@@ -50,13 +51,15 @@ type wizard struct {
 	files map[string]string // to write, by name
 	notes []string          // to print at the end
 	err   error             // ends all questions
+
+	search []string // where to look for files to import
 }
 
 func (w *wizard) run() error {
 	w.say("回车使用方括号里的默认值，Ctrl-C 随时退出；全部答完才会写入文件。\n")
 	role := w.choose("这台机器的角色",
 		"服务端：生成服务端配置，以及每个客户端的配置",
-		"客户端：手动填写服务器信息（已有服务端生成的 clientN.conf 时直接用它，不必再配置）")
+		"客户端：导入服务端生成的 clientN.conf，或手动填写")
 	if role == 0 {
 		w.server()
 	} else {
@@ -159,7 +162,7 @@ func (w *wizard) server() {
 		addr = addr.Next()
 		iface, single := addresses(addr, subnet, v6)
 		server += fmt.Sprintf("\n# client%d\n[Peer]\nPublicKey = %s\nAllowedIPs = %s\n", i+1, cpub, single)
-		w.files[fmt.Sprintf("client%d.conf", i+1)] = clientConf(cpriv, iface, token, pin, dns, pub, allowed, endpoint)
+		w.files[fmt.Sprintf("client%d.conf", i+1)] = clientConf(cpriv, iface, token, pin, dns, pub, "", allowed, endpoint)
 	}
 	w.files["server.conf"] = server
 
@@ -303,8 +306,9 @@ func matching(a netip.Addr, from, v6 netip.Prefix) netip.Addr {
 	return netip.AddrFrom16(b)
 }
 
-// clientConf returns a client's configuration file. token, pin and dns can be empty.
-func clientConf(priv, addr, token, pin, dns, serverPub, allowed, endpoint string) string {
+// clientConf returns a client's configuration file. token, pin, dns and psk can be
+// empty.
+func clientConf(priv, addr, token, pin, dns, serverPub, psk, allowed, endpoint string) string {
 	s := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = %s\n", priv, addr)
 	if token != "" {
 		s += "Token = " + token + "\n"
@@ -315,7 +319,11 @@ func clientConf(priv, addr, token, pin, dns, serverPub, allowed, endpoint string
 	if dns != "" {
 		s += "DNS = " + dns + "\n"
 	}
-	return s + fmt.Sprintf("\n[Peer]\nPublicKey = %s\nAllowedIPs = %s\nEndpoint = %s\nPersistentKeepalive = 25\n", serverPub, allowed, endpoint)
+	s += "\n[Peer]\nPublicKey = " + serverPub + "\n"
+	if psk != "" {
+		s += "PresharedKey = " + psk + "\n"
+	}
+	return s + fmt.Sprintf("AllowedIPs = %s\nEndpoint = %s\nPersistentKeepalive = 25\n", allowed, endpoint)
 }
 
 // authority returns the host and port part of an https URL.
@@ -330,28 +338,118 @@ func authority(host, port string) string {
 }
 
 func (w *wizard) client() {
-	endpoint := w.ask("服务器地址（如 https://vpn.example.com/路径，也可用 h3://、h2://、wss://）", "", checkEndpoint)
-	token := w.ask("Token（没有则留空）", "", nil)
-	pin := w.ask("证书指纹 CertSHA256（服务器用正式证书时留空）", "", func(s string) error {
-		if s == "" {
-			return nil
-		}
-		_, err := selfcert.PinnedConfig(s)
-		return err
-	})
-	pub := w.ask("服务端公钥 PublicKey", "", checkKey)
-	addr := netip.MustParsePrefix(w.ask("本机的隧道地址", "10.9.0.2/24", func(s string) error {
-		_, err := netip.ParsePrefix(s)
-		return err
-	}))
-	allowed := w.ask("经隧道访问的网段（AllowedIPs，逗号分隔；全局代理填 "+everything+"）", addr.Masked().String(), func(s string) error {
-		for _, p := range strings.Split(s, ",") {
-			if _, err := netip.ParsePrefix(strings.TrimSpace(p)); err != nil {
-				return err
+	if w.choose("怎样配置这个客户端",
+		"导入服务端生成的配置文件（clientN.conf）",
+		"手动填写全部信息") == 0 {
+		w.importClient()
+	} else {
+		w.enterClient()
+	}
+	w.notes = append(w.notes, "启动："+w.command(clientFile))
+}
+
+const clientFile = "client.conf"
+
+// importClient copies a file that the server made.
+func (w *wizard) importClient() {
+	var found []string
+	for _, dir := range w.search {
+		names, _ := filepath.Glob(filepath.Join(dir, "client*.conf"))
+		for _, name := range names {
+			if _, err := w.readClient(name); err == nil && !slices.Contains(found, name) {
+				found = append(found, name)
 			}
 		}
-		return nil
-	})
+	}
+	n := len(found)
+	if n > 0 {
+		n = w.choose("要导入的配置文件", append(slices.Clone(found), "其他文件，输入路径")...)
+	}
+	var name string
+	if n < len(found) {
+		name = found[n]
+	} else {
+		name = localPath(w.ask("配置文件的路径（先把服务端生成的 clientN.conf 传到这台机器）", "", func(s string) error {
+			_, err := w.readClient(localPath(s))
+			return err
+		}))
+	}
+	if w.err != nil {
+		return
+	}
+	text, err := w.readClient(name)
+	if err != nil {
+		w.err = err
+		return
+	}
+	w.files[clientFile] = text
+	w.notes = append(w.notes, fmt.Sprintf("已导入 %s。它含有私钥，确认能连接后可以删除原文件。", name))
+}
+
+// localPath makes a path as typed by the user absolute.
+func localPath(s string) string {
+	s = strings.Trim(s, `"'`)
+	if rest, ok := strings.CutPrefix(s, "~/"); ok {
+		if home, err := os.UserHomeDir(); err == nil {
+			s = filepath.Join(home, rest)
+		}
+	}
+	if abs, err := filepath.Abs(s); err == nil {
+		return abs
+	}
+	return s
+}
+
+// readClient returns the text of a client's configuration that can be imported.
+func (w *wizard) readClient(name string) (string, error) {
+	fi, err := os.Stat(name)
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > 1<<20 {
+		return "", errors.New("不是配置文件")
+	}
+	if old, err := os.Stat(filepath.Join(w.dir, clientFile)); err == nil && os.SameFile(fi, old) {
+		return "", errors.New("这就是正在使用的配置，不需要导入")
+	}
+	b, err := os.ReadFile(name)
+	if err != nil {
+		return "", err
+	}
+	text := strings.ReplaceAll(strings.TrimPrefix(string(b), "\ufeff"), "\r\n", "\n")
+	c, err := config.Parse(strings.NewReader(text))
+	if err != nil {
+		return "", err
+	}
+	if c.Listen != "" || c.ProxyListen != "" {
+		return "", errors.New("这是服务端的配置，请选择 clientN.conf")
+	}
+	if len(c.Peers) == 0 || c.Peers[0].Endpoint == "" {
+		return "", errors.New("配置中没有服务器地址（Endpoint）")
+	}
+	return text, checkEndpoint(c.Peers[0].Endpoint)
+}
+
+func (w *wizard) enterClient() {
+	w.say("\n以下各项都可以在服务端生成的 clientN.conf 里找到。")
+	endpoint := w.ask("服务器地址 Endpoint（如 https://vpn.example.com/路径，也可用 h3://、h2://、wss://）", "", checkEndpoint)
+	token := w.ask("Token（没有则留空）", "", nil)
+	pin := w.ask("证书指纹 CertSHA256（服务器用正式证书时留空）", "", optional(func(s string) error {
+		_, err := selfcert.PinnedConfig(s)
+		return err
+	}))
+	pub := w.ask("服务端公钥 PublicKey", "", checkKey)
+	psk := w.ask("预共享密钥 PresharedKey（没有则留空）", "", optional(checkKey))
+	priv := w.ask("本机私钥 PrivateKey（留空则新生成一个，之后要在服务端登记）", "", optional(checkKey))
+	addrs := w.ask("本机的隧道地址 Address（逗号分隔）", "10.9.0.2/24", checkPrefixes)
+	var nets, singles []string
+	for _, s := range strings.Split(addrs, ",") {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(s)); err == nil {
+			nets = append(nets, p.Masked().String())
+			singles = append(singles, netip.PrefixFrom(p.Addr(), p.Addr().BitLen()).String())
+		}
+	}
+	allowed := w.ask("经隧道访问的网段 AllowedIPs（逗号分隔；全局代理填 "+everything+"）", strings.Join(nets, ", "), checkPrefixes)
 	dns := ""
 	if strings.Contains(allowed, "/0") {
 		dns = w.askDNS()
@@ -359,11 +457,40 @@ func (w *wizard) client() {
 	if w.err != nil {
 		return
 	}
-	priv, mine := newKeyPair()
-	w.files["client.conf"] = clientConf(priv, addr.String(), token, pin, dns, pub, allowed, endpoint)
-	w.notes = append(w.notes,
-		fmt.Sprintf("服务端必须登记这台机器，否则握手会失败：在服务器上运行 wsguard config，选“添加客户端”并填写下面的公钥和地址；\n或在服务端配置的末尾加入这几行。之后重启服务端。\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/%d", mine, addr.Addr(), addr.Addr().BitLen()),
-		"启动："+w.command("client.conf"))
+	var mine string
+	if priv == "" {
+		priv, mine = newKeyPair()
+		w.notes = append(w.notes, fmt.Sprintf("服务端必须登记这台机器，否则握手会失败：在服务器上运行 wsguard config，选“添加客户端”并填写下面的公钥和地址；\n或在服务端配置的末尾加入这几行。之后重启服务端。\n[Peer]\nPublicKey = %s\nAllowedIPs = %s", mine, strings.Join(singles, ", ")))
+	} else {
+		b, _ := base64.StdEncoding.DecodeString(priv)
+		k, err := ecdh.X25519().NewPrivateKey(b)
+		if err != nil {
+			w.err = err
+			return
+		}
+		mine = base64.StdEncoding.EncodeToString(k.PublicKey().Bytes())
+		w.notes = append(w.notes, "本机公钥是 "+mine+"，应与服务端登记的一致。")
+	}
+	w.files[clientFile] = clientConf(priv, addrs, token, pin, dns, pub, psk, allowed, endpoint)
+}
+
+// optional accepts an empty answer, and otherwise what check accepts.
+func optional(check func(string) error) func(string) error {
+	return func(s string) error {
+		if s == "" {
+			return nil
+		}
+		return check(s)
+	}
+}
+
+func checkPrefixes(s string) error {
+	for _, p := range strings.Split(s, ",") {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(p)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *wizard) command(file string) string {

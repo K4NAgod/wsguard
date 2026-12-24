@@ -117,7 +117,7 @@ func TestInitBehindProxy(t *testing.T) {
 func TestInitClient(t *testing.T) {
 	dir := t.TempDir()
 	_, pub := newKeyPair()
-	args := []string{"2", "http://x", "h2://vpn.example.com/p", "a#b", "tok", "", "short", pub, "10.9.0.7/24", ""}
+	args := []string{"2", "2", "http://x", "h2://vpn.example.com/p", "a#b", "tok", "", "short", pub, "", "", "10.9.0.7/24", ""}
 	out, err := answer(dir, args...)
 	if err != nil {
 		t.Fatal(err, out)
@@ -149,5 +149,57 @@ func TestInitClient(t *testing.T) {
 	}
 	if _, err := answer(dir, append(args, "y")...); err != nil || read(t, dir, "client.conf") == first {
 		t.Error("did not overwrite after a yes", err)
+	}
+
+	// With the keys that the server already knows.
+	dir = t.TempDir()
+	priv, mine := newKeyPair()
+	psk, _ := newKeyPair()
+	out, err = answer(dir, "2", "2", "wss://vpn.example.com/p", "", "", pub, "short", psk, "short", priv, "10.9.0.7", "10.9.0.7/24, fd00::7/64", "")
+	if err != nil || !strings.Contains(out, mine) || strings.Contains(out, "[Peer]") {
+		t.Fatal(err, out)
+	}
+	s := read(t, dir, "client.conf")
+	if c, err := config.Parse(strings.NewReader(s)); err != nil || len(c.Addresses) != 2 || len(c.Peers[0].AllowedIPs) != 2 || c.Peers[0].PresharedKey == "" || !strings.Contains(s, "PrivateKey = "+priv+"\n") {
+		t.Error(err, s)
+	}
+}
+
+func TestImportClient(t *testing.T) {
+	server := t.TempDir()
+	if out, err := answer(server, "1", "5", "vpn.example.com", "", "", "", "2", ""); err != nil {
+		t.Fatal(err, out)
+	}
+	conf1, conf2 := filepath.Join(server, "client1.conf"), filepath.Join(server, "client2.conf")
+	want := read(t, server, "client2.conf")
+
+	// By path, after some that cannot be used. The result does not depend on how
+	// the file was transferred.
+	os.WriteFile(conf2, []byte("\ufeff"+strings.ReplaceAll(want, "\n", "\r\n")), 0o600)
+	dir := filepath.Join(t.TempDir(), "new")
+	out, err := answer(dir, "2", "1", "", filepath.Join(server, "none.conf"), server, filepath.Join(server, "server.conf"), `"`+conf2+`"`)
+	if err != nil || strings.Count(out, "无效") != 4 || read(t, dir, "client.conf") != want {
+		t.Fatal(err, out)
+	}
+	// The file in use is not a source.
+	if _, err := answer(dir, "2", "1", filepath.Join(dir, "client.conf")); err == nil {
+		t.Error("imported a file onto itself")
+	}
+
+	// From the list, which has only usable files.
+	os.WriteFile(filepath.Join(server, "client0.conf"), []byte("[Interface]\n"), 0o600)
+	pick := func(dir string, lines ...string) (string, error) {
+		var out strings.Builder
+		w := &wizard{in: bufio.NewReader(strings.NewReader(strings.Join(lines, "\n") + "\n")), out: &out, dir: dir, files: map[string]string{}, search: []string{server, server}}
+		err := w.run()
+		return out.String(), err
+	}
+	dir = t.TempDir()
+	out, err = pick(dir, "2", "1", "2")
+	if err != nil || read(t, dir, "client.conf") != want || !strings.Contains(out, "1) "+conf1) || !strings.Contains(out, "3) 其他文件") {
+		t.Fatal(err, out)
+	}
+	if out, err := pick(dir, "2", "1", "3", conf1, "y"); err != nil || read(t, dir, "client.conf") != read(t, server, "client1.conf") {
+		t.Error(err, out)
 	}
 }

@@ -178,7 +178,7 @@ func TestEditIPv6(t *testing.T) {
 func TestEditClient(t *testing.T) {
 	dir := t.TempDir()
 	_, pub := newKeyPair()
-	if out, err := answer(dir, "2", "wss://vpn.example.com/p", "", "", pub, "10.9.0.2/24", "0.0.0.0/0", "-"); err != nil {
+	if out, err := answer(dir, "2", "2", "wss://vpn.example.com/p", "", "", pub, "", "", "10.9.0.2/24", "0.0.0.0/0", "-"); err != nil {
 		t.Fatal(err, out)
 	}
 	conf := filepath.Join(dir, "client.conf")

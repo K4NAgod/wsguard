@@ -201,7 +201,7 @@ func emulate(transport string, loss float64, seed uint64) (result, error) {
 		sb, cb = b, httpbind.New(httpbind.Options{
 			TLSConfig: cliTLS,
 			DialTCP:   client.DialContext,
-			ListenUDP: func() (net.PacketConn, error) { return client.ListenUDP(0) },
+			ListenUDP: func(netip.Addr) (net.PacketConn, error) { return client.ListenUDP(0) },
 		})
 		endpoint = fmt.Sprintf("%s://%s/", transport, underServer)
 	}

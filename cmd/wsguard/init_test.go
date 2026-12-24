@@ -44,7 +44,7 @@ func TestInitServer(t *testing.T) {
 		_, port, _ := net.SplitHostPort(l.Addr().String())
 		l.Close()
 		// Bad answers are asked again.
-		out, err := answer(dir, "1", "9", mode, "https://x/", "127.0.0.1", "0", port, "1", "10.8.0.0/31", "10.8.0.0/29", "6", "5")
+		out, err := answer(dir, "1", "9", mode, "https://x/", "127.0.0.1", "0", port, "1", "10.8.0.0/31", "10.8.0.0/29", "6", "5", "1")
 		if err != nil {
 			t.Fatal(err, out)
 		}
@@ -86,7 +86,7 @@ func TestInitBehindProxy(t *testing.T) {
 	os.WriteFile(cert, certPEM, 0o600)
 	os.WriteFile(key, keyPEM, 0o600)
 
-	if out, err := answer(dir, "1", "4", "2001:db8::1", "", "2", cert, cert, key, "", "", "2"); err != nil {
+	if out, err := answer(dir, "1", "4", "2001:db8::1", "", "2", cert, cert, key, "", "", "2", "2", "bad", "9.9.9.9"); err != nil {
 		t.Fatal(err, out)
 	}
 	c, err := config.Parse(strings.NewReader(read(t, dir, "server.conf")))
@@ -100,13 +100,13 @@ func TestInitBehindProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e := c.Peers[0].Endpoint; !strings.HasPrefix(e, "https://[2001:db8::1]/") || c.CertSHA256 == "" || c.Addresses[0].String() != "10.9.0.3/24" {
+	if e := c.Peers[0].Endpoint; !strings.HasPrefix(e, "https://[2001:db8::1]/") || c.CertSHA256 == "" || len(c.DNS) != 1 || len(c.Peers[0].AllowedIPs) != 2 || c.Addresses[0].String() != "10.9.0.3/24" {
 		t.Errorf("%+v", c)
 	}
 
 	// Only behind a proxy, there is no certificate to ask for.
 	dir = t.TempDir()
-	if out, err := answer(dir, "1", "5", "vpn.example.com", "", "", "", ""); err != nil || !strings.Contains(out, "proxy_pass http://127.0.0.1:8080;") {
+	if out, err := answer(dir, "1", "5", "vpn.example.com", "", "", "", "", ""); err != nil || !strings.Contains(out, "proxy_pass http://127.0.0.1:8080;") {
 		t.Fatal(err, out)
 	}
 	if s := read(t, dir, "server.conf"); strings.Contains(s, "\nListen") || strings.Contains(s, "Cert") {

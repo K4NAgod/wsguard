@@ -43,30 +43,42 @@ irm https://raw.githubusercontent.com/K4NAgod/wsguard/main/install.ps1 -OutFile 
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-脚本会识别系统和处理器，下载源码并编译，安装程序，然后询问几个问题并生成配置。
+首次运行时，脚本会识别系统和处理器，下载源码并编译、安装，再通过问答生成配置，并可注册为开机启动的系统服务。
 
-- 不需要预先安装 Go。已有 1.21 以上版本就直接使用，否则临时下载官方版本并核对校验值。
-- 源码、编译器和缓存都放在一个临时目录里，成功、失败或中断都会删除。编译时需要约 1.5 GB 空闲空间。
-- Windows 上还会下载 wintun.dll，核对校验值后放在程序旁边。
-- 连不上 proxy.golang.org 时改用 goproxy.cn；已设置的 `GOPROXY` 和 `HTTPS_PROXY` 照常生效。
+**安装后**再次运行上面的命令，或运行 `wsguard-manage`（Windows 是安装目录中的 `wsguard-manage.cmd`），会打开管理菜单：更新程序、修改或重新生成配置、注册和控制服务、查看日志、卸载。也可以直接带命令运行，例如 `wsguard-manage update`：
 
-| install.sh | install.ps1 | 作用 |
+| 命令 | 作用 |
+|---|---|
+| `update` | 更新到最新版本并重启服务；新版本无法启动时自动恢复旧版本 |
+| `config` | 修改配置，例如端口、Token、证书、增删客户端；同一目录中的客户端配置会同步修改 |
+| `service` | 注册系统服务并开机启动，或更换它使用的配置 |
+| `start` `stop` `restart` `status` | 控制服务，查看状态和日志 |
+| `uninstall` | 停止并删除服务和程序，并询问是否删除配置和密钥 |
+
+| install.sh | install.ps1 | 选项 |
 |---|---|---|
 | `--dir 目录` | `-Dir 目录` | 安装目录，默认 `/usr/local/bin` 或 `Program Files\wsguard` |
 | `--config-dir 目录` | `-ConfigDir 目录` | 配置目录，默认 `/etc/wsguard` 或 `ProgramData\wsguard` |
 | `--ref 版本` | `-Ref 版本` | 要编译的分支、标签或提交，默认 `main` |
-| `--no-config` | `-NoConfig` | 只安装，不配置 |
-| `-y` | `-Yes` | 不提问，也不配置 |
+| `--force` | `-Force` | 已是最新版时也重新编译 |
+| `--no-config` | `-NoConfig` | 只安装程序 |
+| `--purge` | `-Purge` | 卸载时一并删除配置和密钥 |
+| `-y` | `-Yes` | 不提问，全部用默认值 |
 
-以上是 root 或管理员的默认目录；普通用户会装到自己的目录。通过管道运行时，选项写在 `sudo sh -s --` 后面。
-
-卸载时删除程序目录中的 `wsguard`（Windows 还有 `wintun.dll`）和配置目录即可。脚本不会注册开机启动。
+- 以上是 root 或管理员的默认目录；普通用户会装到自己的目录，但不能注册服务。通过管道运行时，选项写在 `sudo sh -s --` 后面。
+- 支持的服务管理器：systemd、OpenRC、OpenWrt 的 procd、SysV init 和 Windows 服务。意外退出后 5 秒自动重启。
+- 不需要预先安装 Go。已有 1.21 以上版本就直接使用，否则临时下载官方版本并核对校验值。
+- 源码、编译器和缓存都放在一个临时目录里，成功、失败或中断都会删除。编译时需要约 1.5 GB 空闲空间。
+- Windows 上还会下载 wintun.dll，核对校验值后放在程序旁边。卸载时不删除 wintun 驱动，因为 WireGuard 等程序也可能在用。
+- 连不上 proxy.golang.org 时改用 goproxy.cn；已设置的 `GOPROXY` 和 `HTTPS_PROXY` 照常生效。
+- 脚本不修改防火墙，配置结束时会列出需要放行的端口。
 
 ## 使用
 
 ```
 go build ./cmd/wsguard              # 或使用上面的安装脚本
 wsguard init -dir conf              # 交互式生成服务端和客户端的配置
+wsguard config conf/server.conf     # 交互式修改，例如添加客户端
 wsguard gencert vpn.example.com     # 自己写配置，又没有正式证书时
 wsguard up server.conf
 wsguard up client.conf
@@ -77,8 +89,29 @@ wsguard up client.conf
 - 需要管理员或 root 权限。Windows 还要把 [wintun.dll](https://www.wintun.net/) 放在程序同目录。
 - 两端都要运行本程序，官方 WireGuard 客户端不认识这些端点。
 - 隧道 MTU 默认 1280。QUIC 数据报不能分片，调大后整包可能在 h3 上被丢弃。
-- 会自动为 AllowedIPs 添加路由，但会跳过包含服务器地址的网段（例如 `0.0.0.0/0`），否则会形成路由环路。**所以目前不支持全局代理。**
-- 服务端不会设置 IP 转发或 NAT。
+- 会自动为 AllowedIPs 添加路由。
+
+## 全局代理
+
+用 `wsguard init` 生成服务端配置时选择“全部流量”即可。已有的配置这样改：
+
+```
+# 服务端 [Interface]，仅 Linux
+NAT = yes
+
+# 客户端 [Interface]
+DNS = 1.1.1.1, 8.8.8.8
+# 客户端 [Peer]
+AllowedIPs = 0.0.0.0/0, ::/0
+```
+
+- **服务器地址自动绕过隧道。** 做法是标记或绑定隧道自己的连接，而不是给服务器 IP 加路由，所以 CDN 更换 IP 时不受影响，同一 IP 上的其他网站也仍然走隧道。Linux 用 fwmark 和策略路由，Windows 把连接绑定到能到达服务器的物理网卡。
+- **断线时流量不会改走直连。** 程序正常退出后，路由恢复原样。
+- **局域网和已有的入站连接不受影响。** Linux 客户端上，从外部连进来的 SSH 等连接仍从原网卡回复。
+- **IPv6**：隧道没有 IPv6 地址时，写上 `::/0` 可以避免 IPv6 流量绕过隧道泄漏；Linux 上会立即拒绝，程序随即改用 IPv4。
+- **DNS**：Linux 需要 systemd-resolved 或 resolvconf，否则只给出警告。Windows 可能同时向其他网卡的 DNS 服务器查询，不能保证完全没有 DNS 泄漏。
+- **服务端 NAT** 只支持 IPv4，使用 iptables，没有时用 nft。它会打开系统的 IP 转发，退出时删除规则，但不关闭转发。
+- Linux 客户端需要完整的 iproute2，BusyBox 自带的 `ip` 不够。
 
 ## 反向代理与 CDN
 

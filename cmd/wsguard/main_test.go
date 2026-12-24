@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/K4NAgod/wsguard/httpbind"
 	"github.com/K4NAgod/wsguard/internal/config"
 	"github.com/K4NAgod/wsguard/internal/selfcert"
 	"github.com/K4NAgod/wsguard/internal/wgtest"
@@ -137,7 +138,7 @@ func start(t *testing.T, text string) *wgtest.Net {
 	ctx, cancel := context.WithCancel(context.Background())
 	ready, done := make(chan struct{}), make(chan error, 1)
 	go func() {
-		done <- run(ctx, cfg, dev, device.NewLogger(device.LogLevelError, ""), func() error { close(ready); return nil })
+		done <- run(ctx, cfg, httpbind.Options{}, dev, device.NewLogger(device.LogLevelError, ""), func() error { close(ready); return nil })
 	}()
 	select {
 	case <-ready:
@@ -161,9 +162,9 @@ func TestSelectRoutes(t *testing.T) {
 			p("10.9.0.0/24"), p("0.0.0.0/0"), p("192.168.5.7/24"), p("203.0.113.0/24"), p("::/0"),
 		}}},
 	}
-	got := selectRoutes(cfg, []netip.Addr{netip.MustParseAddr("::ffff:203.0.113.9")})
-	want := []netip.Prefix{p("192.168.5.0/24"), p("::/0")}
-	if !slices.Equal(got, want) {
-		t.Errorf("got %v, want %v", got, want)
+	direct, around := selectRoutes(cfg, []netip.Addr{netip.MustParseAddr("::ffff:203.0.113.9")})
+	if !slices.Equal(direct, []netip.Prefix{p("192.168.5.0/24")}) ||
+		!slices.Equal(around, []netip.Prefix{p("0.0.0.0/0"), p("203.0.113.0/24"), p("::/0")}) {
+		t.Errorf("got %v and %v", direct, around)
 	}
 }

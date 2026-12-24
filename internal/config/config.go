@@ -19,6 +19,8 @@ type Config struct {
 	PrivateKey string // hex, as are all keys here
 	Addresses  []netip.Prefix
 	MTU        int
+	DNS        []netip.Addr
+	NAT        bool // server: give clients access to the internet
 	Peers      []Peer
 
 	// Client and server.
@@ -99,6 +101,19 @@ func (c *Config) set(k, v string) (err error) {
 		c.MTU, err = strconv.Atoi(v)
 		if err == nil && (c.MTU < 576 || c.MTU > 65000) {
 			err = errors.New("out of range")
+		}
+	case "dns":
+		for _, f := range strings.Split(v, ",") {
+			a, err := netip.ParseAddr(strings.TrimSpace(f))
+			if err != nil {
+				return err
+			}
+			c.DNS = append(c.DNS, a)
+		}
+	case "nat":
+		c.NAT = v == "yes"
+		if v != "yes" && v != "no" {
+			err = errors.New(`must be "yes" or "no"`)
 		}
 	case "token":
 		c.Token = v

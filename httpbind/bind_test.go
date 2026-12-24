@@ -141,7 +141,7 @@ func setup(t *testing.T, scheme string, udpBlocked bool) *env {
 		FallbackDelay: 300 * time.Millisecond,
 		ProbeInterval: 500 * time.Millisecond,
 		Logf:          e.log.Logf,
-		ListenUDP: func() (net.PacketConn, error) {
+		ListenUDP: func(netip.Addr) (net.PacketConn, error) {
 			c, err := net.ListenPacket("udp", "127.0.0.1:0")
 			return blockableUDP{c, &e.blocked}, err
 		},

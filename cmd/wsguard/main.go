@@ -16,10 +16,9 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/K4NAgod/wsguard/httpbind"
@@ -31,9 +30,16 @@ import (
 
 const usage = `usage:
   wsguard init [-dir <directory>]    ask questions and write the configuration files
-  wsguard up [-v] <config file>      run a tunnel until interrupted (needs administrator or root)
+  wsguard config [-dir <directory>] [<config file>]
+                                     change a configuration interactively
+  wsguard up [-v] [-log <file>] <config file>
+                                     run a tunnel until interrupted (needs administrator or root)
   wsguard gencert <host or IP>...    write a self-signed cert.pem and key.pem, and print the pin
+  wsguard version                    print the source revision
 `
+
+// version is the source revision, set by the install scripts.
+var version = "unknown"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -45,6 +51,10 @@ func main() {
 	switch os.Args[1] {
 	case "init":
 		err = cmdInit(os.Args[2:])
+	case "config":
+		err = cmdConfig(os.Args[2:])
+	case "version":
+		fmt.Println(version)
 	case "up":
 		err = cmdUp(os.Args[2:])
 	case "gencert":
@@ -88,11 +98,26 @@ func cmdGencert(hosts []string) error {
 func cmdUp(args []string) error {
 	fs := flag.NewFlagSet("up", flag.ExitOnError)
 	verbose := fs.Bool("v", false, "log WireGuard internals")
+	logName := fs.String("log", "", "append the log to this file, and keep it small")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		return errors.New("up needs exactly one configuration file")
 	}
-	file := fs.Arg(0)
+	if *logName != "" {
+		l, err := openLog(*logName, 4<<20)
+		if err != nil {
+			return err
+		}
+		log.SetOutput(l)
+	}
+	return runService(func(ctx context.Context, started func()) error {
+		return up(ctx, fs.Arg(0), *verbose, started)
+	})
+}
+
+// up runs the tunnel of a configuration file until ctx is done. It calls started
+// once the tunnel is up.
+func up(ctx context.Context, file string, verbose bool, started func()) error {
 	f, err := os.Open(file)
 	if err != nil {
 		return err
@@ -123,21 +148,38 @@ func cmdUp(args []string) error {
 		name = real
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	level := device.LogLevelError
-	if *verbose {
-		level = device.LogLevelVerbose
+	logger := &device.Logger{
+		Verbosef: device.DiscardLogf,
+		Errorf:   func(format string, args ...any) { log.Printf("ERROR: "+format, args...) },
 	}
-	return run(ctx, cfg, dev, device.NewLogger(level, ""), func() error {
-		return configureInterface(name, cfg.MTU, cfg.Addresses, routes(ctx, cfg))
+	if verbose {
+		logger.Verbosef = log.Printf
+	}
+	var opts httpbind.Options
+	out := outsideTunnel(dev)
+	direct, around := selectRoutes(cfg, resolveEndpoints(ctx, cfg, out.resolve))
+	if len(around) > 0 {
+		opts.Resolve, opts.DialTCP, opts.ListenUDP = out.resolve, out.dialTCP, out.listenUDP
+		all4, all6 := netip.PrefixFrom(netip.IPv4Unspecified(), 0), netip.PrefixFrom(netip.IPv6Unspecified(), 0)
+		if slices.Contains(around, all4) && !slices.Contains(around, all6) {
+			log.Print("warning: IPv6 does not use the tunnel; add ::/0 to AllowedIPs to change that")
+		}
+	}
+	undo := func() {}
+	defer func() { undo() }()
+	return run(ctx, cfg, opts, dev, logger, func() (err error) {
+		if undo, err = configureInterface(name, cfg, direct, around); err != nil {
+			return err
+		}
+		started()
+		return nil
 	})
 }
 
 // run brings a tunnel up on dev, calls ready, and serves until ctx is done. It
 // closes dev.
-func run(ctx context.Context, cfg *config.Config, dev tun.Device, logger *device.Logger, ready func() error) error {
-	opts := httpbind.Options{Token: cfg.Token, Logf: log.Printf}
+func run(ctx context.Context, cfg *config.Config, opts httpbind.Options, dev tun.Device, logger *device.Logger, ready func() error) error {
+	opts.Token, opts.Logf = cfg.Token, log.Printf
 	if cfg.CertSHA256 != "" {
 		var err error
 		if opts.TLSConfig, err = selfcert.PinnedConfig(cfg.CertSHA256); err != nil {
@@ -223,11 +265,8 @@ func run(ctx context.Context, cfg *config.Config, dev tun.Device, logger *device
 	}
 }
 
-// routes returns the AllowedIPs to route into the tunnel. It leaves out those
-// that contain a peer's own endpoint, 0.0.0.0/0 above all: the tunnel's packets
-// would be routed into the tunnel.
-func routes(ctx context.Context, cfg *config.Config) []netip.Prefix {
-	var endpoints []netip.Addr
+// resolveEndpoints returns the addresses of all peers' servers.
+func resolveEndpoints(ctx context.Context, cfg *config.Config, resolve func(context.Context, string) ([]netip.Addr, error)) (out []netip.Addr) {
 	for _, p := range cfg.Peers {
 		if p.Endpoint == "" {
 			continue
@@ -236,17 +275,19 @@ func routes(ctx context.Context, cfg *config.Config) []netip.Prefix {
 		if err != nil {
 			continue // IpcSet reports it
 		}
-		addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", u.Hostname())
+		addrs, err := resolve(ctx, u.Hostname())
 		if err != nil {
 			log.Printf("warning: resolve %s: %v", u.Hostname(), err)
 		}
-		endpoints = append(endpoints, addrs...)
+		out = append(out, addrs...)
 	}
-	return selectRoutes(cfg, endpoints)
+	return out
 }
 
-func selectRoutes(cfg *config.Config, endpoints []netip.Addr) []netip.Prefix {
-	var out []netip.Prefix
+// selectRoutes returns the AllowedIPs to route into the tunnel. around has those
+// that the tunnel's own packets must get around: they contain a server, or all
+// addresses.
+func selectRoutes(cfg *config.Config, endpoints []netip.Addr) (direct, around []netip.Prefix) {
 	for _, p := range cfg.Peers {
 	next:
 		for _, r := range p.AllowedIPs {
@@ -256,14 +297,12 @@ func selectRoutes(cfg *config.Config, endpoints []netip.Addr) []netip.Prefix {
 					continue next // the interface address already provides it
 				}
 			}
-			for _, e := range endpoints {
-				if r.Contains(e.Unmap()) {
-					log.Printf("warning: not routing %s into the tunnel because it contains the server address %s", r, e.Unmap())
-					continue next
-				}
+			if r.Bits() == 0 || slices.ContainsFunc(endpoints, func(e netip.Addr) bool { return r.Contains(e.Unmap()) }) {
+				around = append(around, r)
+			} else {
+				direct = append(direct, r)
 			}
-			out = append(out, r)
 		}
 	}
-	return out
+	return direct, around
 }

@@ -12,11 +12,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -84,15 +86,10 @@ func (w *wizard) server() {
 
 	host := w.ask("服务器的域名或公网 IP", "", checkHost)
 	port := w.ask("对外端口", "443", checkPort)
-	authority := host
-	if port != "443" {
-		authority = net.JoinHostPort(host, port)
-	} else if strings.Contains(host, ":") {
-		authority = "[" + host + "]"
-	}
 	path, token := "/"+strings.ToLower(rand.Text()), rand.Text()
 
-	var conf, pin strings.Builder
+	var conf strings.Builder
+	var pin string
 	if mode != onlyProxy {
 		fmt.Fprintf(&conf, "Listen = :%s\n", port)
 		switch mode {
@@ -101,13 +98,11 @@ func (w *wizard) server() {
 		case onlyH3, proxyAndH3:
 			conf.WriteString("Protocols = h3\n")
 		}
-		cert, key, hash := w.certificate(host)
+		var cert, key string
+		cert, key, pin = w.certificate(host)
 		fmt.Fprintf(&conf, "Cert = %s\nKey = %s\n", cert, key)
-		if hash != "" {
-			fmt.Fprintf(&pin, "CertSHA256 = %s\n", hash)
-			if mode == proxyAndH3 {
-				w.notes = append(w.notes, "客户端固定了证书指纹，所以反向代理必须使用同一张证书。")
-			}
+		if pin != "" && mode == proxyAndH3 {
+			w.notes = append(w.notes, "客户端固定了证书指纹，所以反向代理必须使用同一张证书。")
 		}
 	}
 	if mode == proxyAndH3 || mode == onlyProxy {
@@ -139,21 +134,31 @@ func (w *wizard) server() {
 		}
 		return nil
 	}))
+	allowed, dns := subnet.String(), ""
+	if w.choose("客户端的哪些流量经过隧道", "只有隧道网段，用于访问服务器和其他客户端", "全部流量（全局代理），经这台服务器上网") == 1 {
+		allowed = everything
+		dns = w.askDNS()
+		if runtime.GOOS == "windows" {
+			w.notes = append(w.notes, "Windows 服务端不会自动设置 NAT，需要自行配置，客户端才能经它上网。")
+		} else {
+			conf.WriteString("NAT = yes\n")
+		}
+	}
 	if w.err != nil {
 		return
 	}
 
 	priv, pub := newKeyPair()
 	addr := subnet.Addr().Next()
-	server := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = %s/%d\n%sPath = %s\nToken = %s\n",
-		priv, addr, subnet.Bits(), conf.String(), path, token)
+	endpoint := scheme + "://" + authority(host, port) + path
+	// The comment tells the config command what to write for further clients.
+	server := fmt.Sprintf("[Interface]\n# ClientEndpoint = %s\nPrivateKey = %s\nAddress = %s/%d\n%sPath = %s\nToken = %s\n",
+		endpoint, priv, addr, subnet.Bits(), conf.String(), path, token)
 	for i := range count {
 		cpriv, cpub := newKeyPair()
 		addr = addr.Next()
 		server += fmt.Sprintf("\n# client%d\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/%d\n", i+1, cpub, addr, addr.BitLen())
-		w.files[fmt.Sprintf("client%d.conf", i+1)] = fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = %s/%d\nToken = %s\n%s"+
-			"\n[Peer]\nPublicKey = %s\nAllowedIPs = %s\nEndpoint = %s://%s%s\nPersistentKeepalive = 25\n",
-			cpriv, addr, subnet.Bits(), token, pin.String(), pub, subnet, scheme, authority, path)
+		w.files[fmt.Sprintf("client%d.conf", i+1)] = clientConf(cpriv, netip.PrefixFrom(addr, subnet.Bits()), token, pin, dns, pub, allowed, endpoint)
 	}
 	w.files["server.conf"] = server
 
@@ -183,10 +188,23 @@ func (w *wizard) certificate(host string) (cert, key, pin string) {
 
 	abs := func(p string) string { p, _ = filepath.Abs(strings.Trim(p, `"`)); return p }
 	cert = abs(w.ask("证书文件（PEM，含完整证书链）", "", func(s string) error { _, err := os.ReadFile(abs(s)); return err }))
-	var pair tls.Certificate
-	key = abs(w.ask("私钥文件（PEM）", "", func(s string) (err error) { pair, err = tls.LoadX509KeyPair(cert, abs(s)); return err }))
+	key = abs(w.ask("私钥文件（PEM）", "", func(s string) error { _, err := tls.LoadX509KeyPair(cert, abs(s)); return err }))
 	if w.err != nil {
 		return "", "", ""
+	}
+	pin, err := pinFor(cert, key, host)
+	if w.err = err; pin != "" {
+		w.say("  系统无法验证这张证书，所以客户端会固定它的指纹；以后更换证书时，要同时更新客户端的 CertSHA256。")
+	}
+	return cert, key, pin
+}
+
+// pinFor returns the hash to pin for a certificate, or "" if clients can verify
+// it for host with certificate authorities.
+func pinFor(cert, key, host string) (string, error) {
+	pair, err := tls.LoadX509KeyPair(cert, key)
+	if err != nil {
+		return "", err
 	}
 	chain := x509.NewCertPool()
 	for _, der := range pair.Certificate[1:] {
@@ -195,17 +213,60 @@ func (w *wizard) certificate(host string) (cert, key, pin string) {
 		}
 	}
 	if _, err := pair.Leaf.Verify(x509.VerifyOptions{DNSName: host, Intermediates: chain}); err != nil {
-		w.say("  系统无法验证这张证书（%v），\n  所以客户端会固定它的指纹；以后更换证书时，要同时更新客户端的 CertSHA256。", err)
-		pin = selfcert.Pin(pair.Certificate[0])
+		return selfcert.Pin(pair.Certificate[0]), nil
 	}
-	return cert, key, pin
+	return "", nil
+}
+
+// everything is the AllowedIPs value for a full tunnel.
+const everything = "0.0.0.0/0, ::/0"
+
+func (w *wizard) askDNS() string {
+	dns := w.ask("客户端使用的 DNS 服务器（逗号分隔，填 - 表示不改动系统设置）", "1.1.1.1, 8.8.8.8", func(s string) error {
+		if s == "-" {
+			return nil
+		}
+		for _, a := range strings.Split(s, ",") {
+			if _, err := netip.ParseAddr(strings.TrimSpace(a)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if dns == "-" {
+		return ""
+	}
+	return dns
+}
+
+// clientConf returns a client's configuration file. token, pin and dns can be empty.
+func clientConf(priv string, addr netip.Prefix, token, pin, dns, serverPub, allowed, endpoint string) string {
+	s := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = %s\n", priv, addr)
+	if token != "" {
+		s += "Token = " + token + "\n"
+	}
+	if pin != "" {
+		s += "CertSHA256 = " + pin + "\n"
+	}
+	if dns != "" {
+		s += "DNS = " + dns + "\n"
+	}
+	return s + fmt.Sprintf("\n[Peer]\nPublicKey = %s\nAllowedIPs = %s\nEndpoint = %s\nPersistentKeepalive = 25\n", serverPub, allowed, endpoint)
+}
+
+// authority returns the host and port part of an https URL.
+func authority(host, port string) string {
+	if port != "443" {
+		return net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
+	}
+	return host
 }
 
 func (w *wizard) client() {
-	endpoint := w.ask("服务器地址（如 https://vpn.example.com/路径，也可用 h3://、h2://、wss://）", "", func(s string) error {
-		_, err := httpbind.New(httpbind.Options{}).ParseEndpoint(s)
-		return err
-	})
+	endpoint := w.ask("服务器地址（如 https://vpn.example.com/路径，也可用 h3://、h2://、wss://）", "", checkEndpoint)
 	token := w.ask("Token（没有则留空）", "", nil)
 	pin := w.ask("证书指纹 CertSHA256（服务器用正式证书时留空）", "", func(s string) error {
 		if s == "" {
@@ -214,17 +275,12 @@ func (w *wizard) client() {
 		_, err := selfcert.PinnedConfig(s)
 		return err
 	})
-	pub := w.ask("服务端公钥 PublicKey", "", func(s string) error {
-		if b, err := base64.StdEncoding.DecodeString(s); err != nil || len(b) != 32 {
-			return errors.New("应为 44 个字符的 base64 公钥")
-		}
-		return nil
-	})
+	pub := w.ask("服务端公钥 PublicKey", "", checkKey)
 	addr := netip.MustParsePrefix(w.ask("本机的隧道地址", "10.9.0.2/24", func(s string) error {
 		_, err := netip.ParsePrefix(s)
 		return err
 	}))
-	allowed := w.ask("经隧道访问的网段（AllowedIPs，逗号分隔）", addr.Masked().String(), func(s string) error {
+	allowed := w.ask("经隧道访问的网段（AllowedIPs，逗号分隔；全局代理填 "+everything+"）", addr.Masked().String(), func(s string) error {
 		for _, p := range strings.Split(s, ",") {
 			if _, err := netip.ParsePrefix(strings.TrimSpace(p)); err != nil {
 				return err
@@ -232,20 +288,17 @@ func (w *wizard) client() {
 		}
 		return nil
 	})
+	dns := ""
+	if strings.Contains(allowed, "/0") {
+		dns = w.askDNS()
+	}
 	if w.err != nil {
 		return
 	}
 	priv, mine := newKeyPair()
-	conf := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = %s\n", priv, addr)
-	if token != "" {
-		conf += "Token = " + token + "\n"
-	}
-	if pin != "" {
-		conf += "CertSHA256 = " + pin + "\n"
-	}
-	w.files["client.conf"] = conf + fmt.Sprintf("\n[Peer]\nPublicKey = %s\nAllowedIPs = %s\nEndpoint = %s\nPersistentKeepalive = 25\n", pub, allowed, endpoint)
+	w.files["client.conf"] = clientConf(priv, addr, token, pin, dns, pub, allowed, endpoint)
 	w.notes = append(w.notes,
-		fmt.Sprintf("在服务端配置的末尾加入下面几行，然后重启服务端：\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/%d", mine, addr.Addr(), addr.Addr().BitLen()),
+		fmt.Sprintf("服务端必须登记这台机器，否则握手会失败：在服务器上运行 wsguard config，选“添加客户端”并填写下面的公钥和地址；\n或在服务端配置的末尾加入这几行。之后重启服务端。\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/%d", mine, addr.Addr(), addr.Addr().BitLen()),
 		"启动："+w.command("client.conf"))
 }
 
@@ -259,19 +312,12 @@ func (w *wizard) command(file string) string {
 
 // save checks and writes w.files.
 func (w *wizard) save() error {
-	var names, exist []string
-	for name, text := range w.files {
-		if strings.HasSuffix(name, ".conf") {
-			if _, err := config.Parse(strings.NewReader(text)); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-		}
-		names = append(names, name)
+	var exist []string
+	for name := range w.files {
 		if _, err := os.Lstat(filepath.Join(w.dir, name)); err == nil {
 			exist = append(exist, name)
 		}
 	}
-	slices.Sort(names)
 	slices.Sort(exist)
 	if len(exist) > 0 {
 		w.say("\n%s 中已有：%s", w.dir, strings.Join(exist, "、"))
@@ -286,15 +332,32 @@ func (w *wizard) save() error {
 	if err := os.MkdirAll(w.dir, 0o700); err != nil {
 		return err
 	}
+	if err := w.write(); err != nil {
+		return err
+	}
+	for _, n := range w.notes {
+		w.say("\n* %s", n)
+	}
+	return nil
+}
+
+// write checks all of w.files, writes them, and empties the map.
+func (w *wizard) write() error {
+	names := slices.Sorted(maps.Keys(w.files))
+	for _, name := range names {
+		if strings.HasSuffix(name, ".conf") {
+			if _, err := config.Parse(strings.NewReader(w.files[name])); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+	}
 	for _, name := range names {
 		if err := writePrivate(filepath.Join(w.dir, name), w.files[name]); err != nil {
 			return err
 		}
 	}
+	clear(w.files)
 	w.say("\n已写入 %s：%s", w.dir, strings.Join(names, "、"))
-	for _, n := range w.notes {
-		w.say("\n* %s", n)
-	}
 	return nil
 }
 
@@ -353,11 +416,16 @@ func (w *wizard) ask(question, def string, check func(string) error) string {
 
 // choose returns the index of the chosen option; the first is the default.
 func (w *wizard) choose(question string, options ...string) int {
+	return w.chooseOr(0, question, options...)
+}
+
+// chooseOr is choose with another default.
+func (w *wizard) chooseOr(def int, question string, options ...string) int {
 	w.say("\n%s：", question)
 	for i, o := range options {
 		w.say("  %d) %s", i+1, o)
 	}
-	n, _ := strconv.Atoi(w.ask("选择", "1", func(s string) error {
+	n, _ := strconv.Atoi(w.ask("选择", strconv.Itoa(def+1), func(s string) error {
 		if n, err := strconv.Atoi(s); err != nil || n < 1 || n > len(options) {
 			return fmt.Errorf("请输入 1 到 %d", len(options))
 		}
@@ -389,6 +457,18 @@ func checkSubnet(s string) error {
 	}
 	if p.Addr().BitLen()-p.Bits() < 2 {
 		return errors.New("网段太小")
+	}
+	return nil
+}
+
+func checkEndpoint(s string) error {
+	_, err := httpbind.New(httpbind.Options{}).ParseEndpoint(s)
+	return err
+}
+
+func checkKey(s string) error {
+	if b, err := base64.StdEncoding.DecodeString(s); err != nil || len(b) != 32 {
+		return errors.New("应为 44 个字符的 base64 密钥")
 	}
 	return nil
 }

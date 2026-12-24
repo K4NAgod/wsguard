@@ -7,7 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -106,11 +108,21 @@ func (l *wtLink) recv(ctx context.Context, p []byte) (int, error) {
 }
 
 func (b *Bind) dialH3(ctx context.Context, u *url.URL) (_ link, err error) {
-	addr, err := net.ResolveUDPAddr("udp", hostPort(u))
+	host, port, err := net.SplitHostPort(hostPort(u))
 	if err != nil {
 		return nil, err
 	}
-	pc, err := b.opts.ListenUDP()
+	portNum, err := net.DefaultResolver.LookupPort(ctx, "udp", port)
+	if err != nil {
+		return nil, err
+	}
+	addrs, err := b.opts.Resolve(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	// Like package net, prefer IPv4 where only one address is tried.
+	server := addrs[max(0, slices.IndexFunc(addrs, func(a netip.Addr) bool { return a.Unmap().Is4() }))].Unmap()
+	pc, err := b.opts.ListenUDP(server)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +133,7 @@ func (b *Bind) dialH3(ctx context.Context, u *url.URL) (_ link, err error) {
 			dispose()
 		}
 	}()
-	qc, err := qt.Dial(ctx, addr, b.clientTLS(u, http3.NextProtoH3), quicConfig())
+	qc, err := qt.Dial(ctx, net.UDPAddrFromAddrPort(netip.AddrPortFrom(server, uint16(portNum))), b.clientTLS(u, http3.NextProtoH3), quicConfig())
 	if err != nil {
 		return nil, err
 	}

@@ -76,9 +76,11 @@ type Options struct {
 	// Logf receives connection state changes.
 	Logf func(format string, args ...any)
 
-	// DialTCP and ListenUDP replace the operating system's sockets on clients.
+	// Resolve, DialTCP and ListenUDP replace the operating system's name lookup and
+	// sockets on clients. ListenUDP returns a socket for reaching server.
+	Resolve   func(ctx context.Context, host string) ([]netip.Addr, error)
 	DialTCP   func(ctx context.Context, network, addr string) (net.Conn, error)
-	ListenUDP func() (net.PacketConn, error)
+	ListenUDP func(server netip.Addr) (net.PacketConn, error)
 }
 
 // Bind implements conn.Bind for both roles, and http.Handler for the server role.
@@ -140,8 +142,13 @@ func New(opts Options) *Bind {
 	if opts.DialTCP == nil {
 		opts.DialTCP = new(net.Dialer).DialContext
 	}
+	if opts.Resolve == nil {
+		opts.Resolve = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
 	if opts.ListenUDP == nil {
-		opts.ListenUDP = func() (net.PacketConn, error) { return net.ListenUDP("udp", nil) }
+		opts.ListenUDP = func(netip.Addr) (net.PacketConn, error) { return net.ListenUDP("udp", nil) }
 	}
 	return &Bind{opts: opts}
 }

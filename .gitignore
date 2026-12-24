@@ -1,0 +1,13 @@
+# Binaries
+/wsguard
+/bench
+*.exe
+*.dll
+*.test
+*.prof
+
+# Keys, certificates and real configurations hold secrets
+*.pem
+*.key
+*.conf
+!/examples/*.conf

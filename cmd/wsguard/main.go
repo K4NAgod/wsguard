@@ -1,0 +1,266 @@
+// Command wsguard runs a WireGuard interface whose packets travel over
+// WebTransport (HTTP/3) or WebSocket (HTTP/2).
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/K4NAgod/wsguard/httpbind"
+	"github.com/K4NAgod/wsguard/internal/config"
+	"github.com/K4NAgod/wsguard/internal/selfcert"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun"
+)
+
+const usage = `usage:
+  wsguard up [-v] <config file>      run a tunnel until interrupted (needs administrator or root)
+  wsguard gencert <host or IP>...    write a self-signed cert.pem and key.pem, and print the pin
+`
+
+func main() {
+	log.SetFlags(log.LstdFlags)
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	var err error
+	switch os.Args[1] {
+	case "up":
+		err = cmdUp(os.Args[2:])
+	case "gencert":
+		err = cmdGencert(os.Args[2:])
+	default:
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func cmdGencert(hosts []string) error {
+	if len(hosts) == 0 {
+		return errors.New("gencert needs at least one host name or IP")
+	}
+	certPEM, keyPEM, err := selfcert.Generate(hosts, 10*365*24*time.Hour)
+	if err != nil {
+		return err
+	}
+	for _, f := range []struct {
+		name string
+		data []byte
+		perm os.FileMode
+	}{{"key.pem", keyPEM, 0o600}, {"cert.pem", certPEM, 0o644}} {
+		w, err := os.OpenFile(f.name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, f.perm)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(f.data)
+		if err := errors.Join(err, w.Close()); err != nil {
+			return err
+		}
+	}
+	block, _ := pem.Decode(certPEM)
+	fmt.Printf("wrote cert.pem and key.pem; clients need this in [Interface]:\nCertSHA256 = %s\n", selfcert.Pin(block.Bytes))
+	return nil
+}
+
+func cmdUp(args []string) error {
+	fs := flag.NewFlagSet("up", flag.ExitOnError)
+	verbose := fs.Bool("v", false, "log WireGuard internals")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		return errors.New("up needs exactly one configuration file")
+	}
+	file := fs.Arg(0)
+	f, err := os.Open(file)
+	if err != nil {
+		return err
+	}
+	cfg, err := config.Parse(f)
+	f.Close()
+	if err != nil {
+		return fmt.Errorf("%s: %w", file, err)
+	}
+	if cfg.MTU == 0 {
+		cfg.MTU = httpbind.MTU
+	} else if cfg.MTU > httpbind.MTU {
+		log.Printf("warning: MTU %d exceeds %d; full packets may be dropped on HTTP/3", cfg.MTU, httpbind.MTU)
+	}
+	// Relative certificate paths are relative to the configuration file.
+	for _, p := range []*string{&cfg.Cert, &cfg.Key} {
+		if *p != "" && !filepath.IsAbs(*p) {
+			*p = filepath.Join(filepath.Dir(file), *p)
+		}
+	}
+
+	name := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+	dev, err := tun.CreateTUN(name, cfg.MTU)
+	if err != nil {
+		return fmt.Errorf("create interface %s: %w (this needs administrator or root rights, and wintun.dll on Windows)", name, err)
+	}
+	if real, err := dev.Name(); err == nil {
+		name = real
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	level := device.LogLevelError
+	if *verbose {
+		level = device.LogLevelVerbose
+	}
+	return run(ctx, cfg, dev, device.NewLogger(level, ""), func() error {
+		return configureInterface(name, cfg.MTU, cfg.Addresses, routes(ctx, cfg))
+	})
+}
+
+// run brings a tunnel up on dev, calls ready, and serves until ctx is done. It
+// closes dev.
+func run(ctx context.Context, cfg *config.Config, dev tun.Device, logger *device.Logger, ready func() error) error {
+	opts := httpbind.Options{Token: cfg.Token, Logf: log.Printf}
+	if cfg.CertSHA256 != "" {
+		var err error
+		if opts.TLSConfig, err = selfcert.PinnedConfig(cfg.CertSHA256); err != nil {
+			dev.Close()
+			return err
+		}
+	}
+	bind := httpbind.New(opts)
+	wg := device.NewDevice(dev, bind, logger)
+	defer wg.Close()
+	if err := wg.IpcSet(cfg.UAPI()); err != nil {
+		return err
+	}
+
+	if (cfg.Listen != "" || cfg.ProxyListen != "") && cfg.Token == "" {
+		log.Print("warning: no Token set; anyone can hold connections open to this server")
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != cfg.Path {
+			http.NotFound(w, r)
+			return
+		}
+		bind.ServeHTTP(w, r)
+	})
+	serveErr := make(chan error, 2)
+	if cfg.ProxyListen != "" {
+		ln, err := net.Listen("tcp", cfg.ProxyListen)
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+		go func() { serveErr <- httpbind.ServeProxied(ctx, ln, handler) }()
+		log.Printf("listening on %s for a reverse proxy (cleartext HTTP)", ln.Addr())
+	}
+	if cfg.Listen != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.Cert, cfg.Key)
+		if err != nil {
+			return err
+		}
+		var ln net.Listener
+		var pc net.PacketConn
+		addr := cfg.Listen
+		if cfg.H2 {
+			if ln, err = net.Listen("tcp", addr); err != nil {
+				return err
+			}
+			defer ln.Close()
+			addr = ln.Addr().String() // the same port for both, if it was 0
+			log.Printf("listening on %s/tcp (h2)", addr)
+		}
+		if cfg.H3 {
+			if pc, err = net.ListenPacket("udp", addr); err != nil {
+				return err
+			}
+			defer pc.Close()
+			log.Printf("listening on %s/udp (h3)", pc.LocalAddr())
+		}
+		if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
+			log.Printf("certificate valid until %s", leaf.NotAfter.Format(time.DateOnly))
+		}
+		go func() {
+			serveErr <- httpbind.Serve(ctx, ln, pc, &tls.Config{Certificates: []tls.Certificate{cert}}, handler)
+		}()
+	}
+
+	if err := wg.Up(); err != nil {
+		return err
+	}
+	if err := ready(); err != nil {
+		return err
+	}
+	log.Print("tunnel is up; press Ctrl-C to stop")
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-wg.Wait():
+		return errors.New("the network interface was closed")
+	case err := <-serveErr:
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+}
+
+// routes returns the AllowedIPs to route into the tunnel. It leaves out those
+// that contain a peer's own endpoint, 0.0.0.0/0 above all: the tunnel's packets
+// would be routed into the tunnel.
+func routes(ctx context.Context, cfg *config.Config) []netip.Prefix {
+	var endpoints []netip.Addr
+	for _, p := range cfg.Peers {
+		if p.Endpoint == "" {
+			continue
+		}
+		u, err := url.Parse(p.Endpoint)
+		if err != nil {
+			continue // IpcSet reports it
+		}
+		addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", u.Hostname())
+		if err != nil {
+			log.Printf("warning: resolve %s: %v", u.Hostname(), err)
+		}
+		endpoints = append(endpoints, addrs...)
+	}
+	return selectRoutes(cfg, endpoints)
+}
+
+func selectRoutes(cfg *config.Config, endpoints []netip.Addr) []netip.Prefix {
+	var out []netip.Prefix
+	for _, p := range cfg.Peers {
+	next:
+		for _, r := range p.AllowedIPs {
+			r = r.Masked()
+			for _, a := range cfg.Addresses {
+				if a.Masked() == r {
+					continue next // the interface address already provides it
+				}
+			}
+			for _, e := range endpoints {
+				if r.Contains(e.Unmap()) {
+					log.Printf("warning: not routing %s into the tunnel because it contains the server address %s", r, e.Unmap())
+					continue next
+				}
+			}
+			out = append(out, r)
+		}
+	}
+	return out
+}

@@ -1,0 +1,391 @@
+// Package httpbind implements a wireguard-go conn.Bind that carries WireGuard
+// datagrams over HTTP, in one of two modes:
+//
+//   - h3: a WebTransport session over HTTP/3. Datagrams travel in unreliable
+//     QUIC DATAGRAM frames, so TCP inside the tunnel behaves as over UDP.
+//   - h2: a WebSocket. It needs only TCP, at the price of TCP-over-TCP behaviour
+//     when packets are lost. Like browsers, it uses an HTTP/2 stream (RFC 8441) if
+//     the server or proxy it reaches announces support, and otherwise an HTTP/1.1
+//     Upgrade (RFC 6455), which is what nginx and most CDNs can forward.
+//
+// An https:// endpoint uses h3 and falls back to h2 when h3 is slow or blocked;
+// while on h2 it keeps probing h3 and moves over once that works. h3:// and h2://
+// endpoints force a mode. wss:// skips the HTTP/2 attempt.
+//
+// Three properties shape the code:
+//
+//   - Send never blocks on the network. Each endpoint has a short bounded queue
+//     and drops when it is full, so that TCP inside the tunnel gets a loss
+//     signal instead of ever-growing delay.
+//   - A broken connection is not a broken tunnel. The WireGuard session outlives
+//     the HTTP connection; the client redials when it next has something to send,
+//     and the server learns the new path through normal WireGuard roaming.
+//   - Switching modes is the same thing as reconnecting, so it is seamless.
+package httpbind
+
+import (
+	"context"
+	"crypto/subtle"
+	"crypto/tls"
+	"errors"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"sync"
+	"time"
+
+	"golang.zx2c4.com/wireguard/conn"
+)
+
+const (
+	maxDatagram  = 65535
+	batchSize    = 128
+	sendBatch    = 32 // most queued datagrams handed to a link at once
+	writeTimeout = 10 * time.Second
+	dialTimeout  = 10 * time.Second
+	minBackoff   = 250 * time.Millisecond
+	maxBackoff   = 15 * time.Second
+
+	// retireDelay is how long a replaced connection keeps receiving. The server
+	// moves to the new one when the client next sends, which WireGuard's passive
+	// keepalive guarantees within 10 seconds of receiving data.
+	retireDelay = 15 * time.Second
+
+	// MTU is the largest tunnel MTU that always fits an h3 datagram.
+	MTU = 1280
+
+	defaultQueueLen      = 256
+	defaultFallbackDelay = time.Second
+	defaultProbeInterval = 2 * time.Minute
+)
+
+// Options configures a Bind. The zero value is usable.
+type Options struct {
+	// Token, if set, is sent by clients and required by servers as a bearer token.
+	Token string
+	// TLSConfig is used by clients.
+	TLSConfig *tls.Config
+	// QueueLen is the per-endpoint send queue length in packets.
+	QueueLen int
+	// FallbackDelay is how long an https:// endpoint waits for h3 before also
+	// trying h2.
+	FallbackDelay time.Duration
+	// ProbeInterval is how often h3 is retried while on h2.
+	ProbeInterval time.Duration
+	// Logf receives connection state changes.
+	Logf func(format string, args ...any)
+
+	// DialTCP and ListenUDP replace the operating system's sockets on clients.
+	DialTCP   func(ctx context.Context, network, addr string) (net.Conn, error)
+	ListenUDP func() (net.PacketConn, error)
+}
+
+// Bind implements conn.Bind for both roles, and http.Handler for the server role.
+type Bind struct {
+	opts Options
+
+	mu  sync.Mutex
+	gen *generation // nil while closed
+}
+
+// generation is the state between one Open and the matching Close. WireGuard
+// reopens its Bind whenever the device goes down and up.
+type generation struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	recv   chan datagram
+}
+
+type datagram struct {
+	buf *[]byte
+	n   int
+	ep  *endpoint // set on received datagrams
+}
+
+func (d datagram) bytes() []byte { return (*d.buf)[:d.n] }
+
+// link is one established connection carrying datagrams.
+type link interface {
+	mode() mode
+	// send sends datagrams in order. It may block. Any error means the link is dead.
+	send(ctx context.Context, batch []datagram) error
+	// recv reads one datagram into p, which holds maxDatagram bytes.
+	recv(ctx context.Context, p []byte) (int, error)
+	close()
+}
+
+var (
+	_ conn.Bind     = (*Bind)(nil)
+	_ http.Handler  = (*Bind)(nil)
+	_ conn.Endpoint = (*endpoint)(nil)
+
+	bufPool = sync.Pool{New: func() any { b := make([]byte, maxDatagram); return &b }}
+)
+
+// New returns a closed Bind; wireguard-go opens it when the device comes up.
+func New(opts Options) *Bind {
+	if opts.QueueLen <= 0 {
+		opts.QueueLen = defaultQueueLen
+	}
+	if opts.FallbackDelay <= 0 {
+		opts.FallbackDelay = defaultFallbackDelay
+	}
+	if opts.ProbeInterval <= 0 {
+		opts.ProbeInterval = defaultProbeInterval
+	}
+	if opts.Logf == nil {
+		opts.Logf = func(string, ...any) {}
+	}
+	if opts.DialTCP == nil {
+		opts.DialTCP = new(net.Dialer).DialContext
+	}
+	if opts.ListenUDP == nil {
+		opts.ListenUDP = func() (net.PacketConn, error) { return net.ListenUDP("udp", nil) }
+	}
+	return &Bind{opts: opts}
+}
+
+// Open implements conn.Bind. There is no port to listen on, so port is echoed.
+func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.gen != nil {
+		return nil, 0, conn.ErrBindAlreadyOpen
+	}
+	g := &generation{recv: make(chan datagram, batchSize)}
+	g.ctx, g.cancel = context.WithCancel(context.Background())
+	b.gen = g
+	return []conn.ReceiveFunc{g.receive}, port, nil
+}
+
+// Close implements conn.Bind. It drops every connection.
+func (b *Bind) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.gen != nil {
+		b.gen.cancel()
+		b.gen = nil
+	}
+	return nil
+}
+
+func (b *Bind) SetMark(uint32) error { return nil }
+func (b *Bind) BatchSize() int       { return batchSize }
+
+func (b *Bind) current() *generation {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.gen
+}
+
+// ParseEndpoint implements conn.Bind.
+func (b *Bind) ParseEndpoint(s string) (conn.Endpoint, error) {
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, err
+	}
+	m, ok := schemes[u.Scheme]
+	if !ok || u.Hostname() == "" {
+		return nil, errors.New("httpbind: endpoint must be an https, h3, h2 or wss URL")
+	}
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	return &endpoint{name: s, url: u, mode: m, sendq: make(chan datagram, b.opts.QueueLen)}, nil
+}
+
+// Send implements conn.Bind. It copies and queues, dropping when the queue is full.
+func (b *Bind) Send(bufs [][]byte, cep conn.Endpoint) error {
+	ep, ok := cep.(*endpoint)
+	if !ok {
+		return conn.ErrWrongEndpointType
+	}
+	g := b.current()
+	if g == nil {
+		return net.ErrClosed
+	}
+	if ep.url != nil {
+		ep.ensureClient(b, g)
+	} else if ep.ctx.Err() != nil {
+		return net.ErrClosed // the client went away; it has to reconnect to us
+	}
+	for _, p := range bufs {
+		buf := bufPool.Get().(*[]byte)
+		select {
+		case ep.sendq <- datagram{buf: buf, n: copy(*buf, p)}:
+		default:
+			bufPool.Put(buf)
+		}
+	}
+	return nil
+}
+
+func (g *generation) receive(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+	take := func(i int, d datagram) {
+		sizes[i] = copy(packets[i], (*d.buf)[:d.n])
+		eps[i] = d.ep
+		bufPool.Put(d.buf)
+	}
+	select {
+	case <-g.ctx.Done():
+		return 0, net.ErrClosed
+	case d := <-g.recv:
+		take(0, d)
+	}
+	n := 1
+	for n < len(packets) {
+		select {
+		case d := <-g.recv:
+			take(n, d)
+			n++
+		default:
+			return n, nil
+		}
+	}
+	return n, nil
+}
+
+// ServeHTTP accepts a client's WebTransport session or WebSocket, over any HTTP
+// version, and serves it until it closes. Requests that are neither, or lack the
+// token, get 404 so that the endpoint does not advertise itself.
+func (b *Bind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	accept := acceptor(r)
+	if accept == nil || !b.authorized(r) {
+		http.NotFound(w, r)
+		return
+	}
+	g := b.current()
+	if g == nil {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	l, err := accept(w, r)
+	if err != nil {
+		b.opts.Logf("%s: %v", r.RemoteAddr, err)
+		return
+	}
+	ctx, cancel := context.WithCancel(g.ctx)
+	defer cancel()
+	defer context.AfterFunc(r.Context(), cancel)()
+	addr, _ := netip.ParseAddrPort(r.RemoteAddr)
+	ep := &endpoint{
+		addr:  addr,
+		mode:  l.mode(),
+		sendq: make(chan datagram, b.opts.QueueLen),
+		ctx:   ctx,
+	}
+	b.opts.Logf("%s: connected via %s", r.RemoteAddr, l.mode())
+	go func() {
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case d := <-ep.sendq:
+				if ep.sendQueued(ctx, l, d) != nil {
+					return
+				}
+			}
+		}
+	}()
+	readLoop(ctx, l, g, ep)
+	b.opts.Logf("%s: disconnected", r.RemoteAddr)
+}
+
+func (b *Bind) authorized(r *http.Request) bool {
+	return b.opts.Token == "" ||
+		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+b.opts.Token)) == 1
+}
+
+func (b *Bind) requestHeader() http.Header {
+	h := http.Header{}
+	if b.opts.Token != "" {
+		h.Set("Authorization", "Bearer "+b.opts.Token)
+	}
+	return h
+}
+
+// sendQueued sends first and whatever else is already queued. It does not wait for
+// more, so batching costs no latency.
+func (e *endpoint) sendQueued(ctx context.Context, l link, first datagram) error {
+	batch := append(make([]datagram, 0, sendBatch), first)
+fill:
+	for len(batch) < sendBatch {
+		select {
+		case d := <-e.sendq:
+			batch = append(batch, d)
+		default:
+			break fill
+		}
+	}
+	err := l.send(ctx, batch)
+	for _, d := range batch {
+		bufPool.Put(d.buf)
+	}
+	return err
+}
+
+// readLoop delivers datagrams to g until the link fails, then closes it.
+// Blocking on a full g.recv is intended: h2 turns it into backpressure, and h3
+// drops in quic-go's bounded receive queue.
+func readLoop(ctx context.Context, l link, g *generation, ep *endpoint) {
+	defer l.close()
+	for {
+		buf := bufPool.Get().(*[]byte)
+		n, err := l.recv(ctx, *buf)
+		if err != nil {
+			bufPool.Put(buf)
+			return
+		}
+		select {
+		case g.recv <- datagram{buf: buf, n: n, ep: ep}:
+		case <-ctx.Done():
+			bufPool.Put(buf)
+			return
+		}
+	}
+}
+
+// endpoint is a peer's address: a URL to dial (client side) or an accepted
+// connection (server side, url == nil).
+type endpoint struct {
+	name  string // as configured
+	url   *url.URL
+	addr  netip.AddrPort
+	mode  mode
+	sendq chan datagram
+	ctx   context.Context // server side: done when the connection is gone
+
+	mu  sync.Mutex
+	gen *generation // client side: generation whose runClient is active
+}
+
+func (e *endpoint) ClearSrc()           {}
+func (e *endpoint) SrcToString() string { return "" }
+func (e *endpoint) SrcIP() netip.Addr   { return netip.Addr{} }
+func (e *endpoint) DstIP() netip.Addr   { return e.addr.Addr() }
+
+func (e *endpoint) DstToString() string {
+	if e.url != nil {
+		return e.name
+	}
+	return e.addr.String()
+}
+
+func (e *endpoint) DstToBytes() []byte {
+	if e.url != nil {
+		return []byte(e.name)
+	}
+	b, _ := e.addr.MarshalBinary()
+	return b
+}
+
+func (e *endpoint) ensureClient(b *Bind, g *generation) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.gen != g {
+		e.gen = g
+		go e.runClient(b, g)
+	}
+}

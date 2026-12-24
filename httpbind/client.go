@@ -1,0 +1,235 @@
+package httpbind
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+type mode int
+
+const (
+	modeAuto mode = iota // h3, falling back to h2
+	modeH3               // WebTransport over HTTP/3
+	modeH2               // WebSocket over HTTP/2, or HTTP/1.1 where that is unavailable
+	modeH1               // WebSocket over HTTP/1.1
+)
+
+var schemes = map[string]mode{"https": modeAuto, "h3": modeH3, "h2": modeH2, "wss": modeH1}
+
+func (m mode) String() string { return [...]string{"auto", "h3", "h2", "http/1.1"}[m] }
+
+// session is a link in use by a client endpoint.
+type session struct {
+	link
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (e *endpoint) start(g *generation, l link) *session {
+	s := &session{link: l}
+	s.ctx, s.cancel = context.WithCancel(g.ctx)
+	go func() {
+		defer s.cancel()
+		readLoop(s.ctx, l, g, e)
+	}()
+	return s
+}
+
+// runClient writes queued datagrams, dialing on demand, until g is closed.
+func (e *endpoint) runClient(b *Bind, g *generation) {
+	var (
+		cur     *session
+		upgrade <-chan link // yields an h3 link while cur is an h2 fallback
+		h3Down  bool        // the last h3 attempt failed; do not wait for the next
+		backoff time.Duration
+		retryAt time.Time
+	)
+	for {
+		var d datagram
+		select {
+		case <-g.ctx.Done():
+			return
+		case l := <-upgrade:
+			b.opts.Logf("%s: moved from %s to %s", e.name, cur.mode(), l.mode())
+			time.AfterFunc(retireDelay, cur.cancel)
+			cur, upgrade, h3Down = e.start(g, l), nil, false
+			continue
+		case d = <-e.sendq:
+		}
+
+		if cur == nil || cur.ctx.Err() != nil {
+			cur, upgrade = nil, nil
+			if time.Now().Before(retryAt) {
+				bufPool.Put(d.buf)
+				continue
+			}
+			l, pending, err := b.connect(g.ctx, e, h3Down)
+			if err != nil {
+				backoff = min(max(backoff*2, minBackoff), maxBackoff)
+				retryAt = time.Now().Add(backoff)
+				bufPool.Put(d.buf)
+				if g.ctx.Err() == nil {
+					b.opts.Logf("%s: %v; retrying in %v", e.name, err, backoff)
+				}
+				continue
+			}
+			b.opts.Logf("%s: connected via %s", e.name, l.mode())
+			backoff = 0
+			cur = e.start(g, l)
+			if e.mode == modeAuto {
+				h3Down = l.mode() != modeH3
+				if h3Down {
+					upgrade = b.probeH3(cur.ctx, e, pending)
+				}
+			}
+		}
+		if err := e.sendQueued(cur.ctx, cur, d); err != nil {
+			cur.cancel()
+		}
+	}
+}
+
+type dialResult struct {
+	link
+	err error
+}
+
+// attempt is a dial in progress. Canceling it also disposes of a link that
+// nobody received.
+type attempt struct {
+	result chan dialResult
+	cancel context.CancelFunc
+}
+
+func (b *Bind) attempt(ctx context.Context, e *endpoint, m mode) *attempt {
+	ctx, cancel := context.WithCancel(ctx)
+	a := &attempt{result: make(chan dialResult), cancel: cancel}
+	go func() {
+		dctx, dcancel := context.WithTimeout(ctx, dialTimeout)
+		defer dcancel()
+		var r dialResult
+		if r.link, r.err = b.dial(dctx, e, m); r.err != nil {
+			r.err = fmt.Errorf("%s: %w", m, r.err)
+		}
+		select {
+		case a.result <- r:
+		case <-ctx.Done():
+			if r.err == nil {
+				r.link.close()
+			}
+		}
+	}()
+	return a
+}
+
+func (b *Bind) dial(ctx context.Context, e *endpoint, m mode) (link, error) {
+	switch m {
+	case modeH3:
+		return b.dialH3(ctx, e.url)
+	case modeH2:
+		return b.dialWebSocket(ctx, e.url)
+	default:
+		return b.dialH1(ctx, e.url)
+	}
+}
+
+// connect establishes a link. In auto mode it gives h3 a head start and takes the
+// first of h3 and h2 to succeed; if that is h2 while h3 is still being tried, the
+// h3 attempt is returned too.
+func (b *Bind) connect(ctx context.Context, e *endpoint, h3Down bool) (link, *attempt, error) {
+	if e.mode != modeAuto {
+		ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+		l, err := b.dial(ctx, e, e.mode)
+		return l, nil, err
+	}
+
+	delay := b.opts.FallbackDelay
+	if h3Down {
+		delay = 0
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	h3 := b.attempt(ctx, e, modeH3)
+	var h2 *attempt
+	var h3Result, h2Result <-chan dialResult = h3.result, nil
+	startH2 := func() {
+		if h2 == nil {
+			h2 = b.attempt(ctx, e, modeH2)
+			h2Result = h2.result
+		}
+	}
+	var h3Err, h2Err error
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-timer.C:
+			startH2()
+		case r := <-h3Result:
+			h3.cancel()
+			if r.err == nil {
+				if h2 != nil {
+					h2.cancel()
+				}
+				return r.link, nil, nil
+			}
+			h3Err, h3Result = r.err, nil
+			startH2()
+		case r := <-h2Result:
+			h2.cancel()
+			if r.err == nil {
+				if h3Err != nil {
+					b.opts.Logf("%s: %v", e.name, h3Err)
+					return r.link, nil, nil
+				}
+				return r.link, h3, nil
+			}
+			h2Err, h2Result = r.err, nil
+		}
+		if h3Err != nil && h2Err != nil {
+			return nil, nil, errors.Join(h3Err, h2Err)
+		}
+	}
+}
+
+// probeH3 tries h3 until it works or ctx, the h2 session's context, is done.
+// pending is an attempt already under way, or nil.
+func (b *Bind) probeH3(ctx context.Context, e *endpoint, pending *attempt) <-chan link {
+	out := make(chan link)
+	go func() {
+		a := pending
+		for {
+			if a == nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(b.opts.ProbeInterval):
+				}
+				a = b.attempt(ctx, e, modeH3)
+			}
+			var r dialResult
+			select {
+			case <-ctx.Done():
+				a.cancel()
+				return
+			case r = <-a.result:
+				a.cancel()
+				a = nil
+			}
+			if r.err != nil {
+				continue
+			}
+			select {
+			case out <- r.link:
+			case <-ctx.Done():
+				r.link.close()
+			}
+			return
+		}
+	}()
+	return out
+}

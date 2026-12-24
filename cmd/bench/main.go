@@ -1,0 +1,400 @@
+// Command bench compares WireGuard over plain UDP, WebTransport (h3) and
+// WebSocket (h2).
+//
+//	bench            emulated link: goodput and latency at several loss rates
+//	bench -loopback  real loopback sockets: throughput, packet rate and latency limits
+//
+// Everything runs in one process on gVisor netstack; no privileges are needed.
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"runtime"
+	"runtime/pprof"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/K4NAgod/wsguard/httpbind"
+	"github.com/K4NAgod/wsguard/internal/netem"
+	"github.com/K4NAgod/wsguard/internal/selfcert"
+	"github.com/K4NAgod/wsguard/internal/wgtest"
+	"golang.zx2c4.com/wireguard/conn"
+)
+
+var (
+	loopback = flag.Bool("loopback", false, "measure CPU-bound limits on real loopback")
+	mbps     = flag.Float64("mbps", 50, "emulated bottleneck rate")
+	rtt      = flag.Duration("rtt", 40*time.Millisecond, "emulated round-trip time")
+	seeds    = flag.Int("seeds", 3, "runs per case")
+	parallel = flag.Int("parallel", 6, "emulated runs at once")
+	duration = flag.Duration("t", 8*time.Second, "bulk transfer time")
+	rack     = flag.Bool("rack", false, "use gVisor's RACK recovery on the emulated hosts")
+	profile  = flag.String("cpuprofile", "", "write a CPU profile to this file")
+	only     = flag.String("only", "", "with -loopback, run just the tests whose name contains this")
+	mtu      = flag.Int("mtu", httpbind.MTU, "MTU inside the tunnel")
+	vias     = flag.String("via", "tcp,udp,h3,h2", "transports to compare")
+	lossList = flag.String("loss", "0,0.1,1,3", "loss rates to emulate, in percent")
+)
+
+var (
+	underServer = netip.MustParseAddr("192.0.2.1")
+	underClient = netip.MustParseAddr("192.0.2.2")
+)
+
+func main() {
+	flag.Parse()
+	if *profile != "" {
+		f, err := os.Create(*profile)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			log.Fatal(err)
+		}
+		defer pprof.StopCPUProfile()
+	}
+	if *loopback {
+		runLoopback()
+		return
+	}
+	runEmulated()
+}
+
+// ---- emulated link ----
+
+type result struct {
+	goodput    float64 // Mbit/s
+	idle, load []time.Duration
+	idleSent   int
+	loadSent   int
+}
+
+func runEmulated() {
+	type key struct {
+		transport string
+		loss      float64
+	}
+	transports := strings.Split(*vias, ",")
+	var losses []float64
+	for _, s := range strings.Split(*lossList, ",") {
+		pct, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			log.Fatal(err)
+		}
+		losses = append(losses, pct/100)
+	}
+
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		res = map[key][]result{}
+		sem = make(chan struct{}, *parallel)
+	)
+	for seed := range *seeds {
+		for _, loss := range losses {
+			for _, tr := range transports {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					r, err := emulate(tr, loss, uint64(seed+1))
+					if err != nil {
+						log.Printf("%s loss=%v seed=%d: %v", tr, loss, seed, err)
+						return
+					}
+					mu.Lock()
+					res[key{tr, loss}] = append(res[key{tr, loss}], r)
+					mu.Unlock()
+				}()
+			}
+		}
+	}
+	wg.Wait()
+
+	fmt.Printf("link: %v Mbit/s, RTT %v, buffer = 1 RTT, %d CPUs\n", *mbps, *rtt, runtime.NumCPU())
+	fmt.Println("tcp = plain TCP on the link, no tunnel")
+	fmt.Println("one-way latency (ms) of a 100 pkt/s UDP stream: p50/p99/max, (lost %)")
+	fmt.Printf("%-6s %-7s %-24s %-28s %s\n", "loss", "via", "goodput Mbit/s (runs)", "latency idle", "latency under load")
+	for _, loss := range losses {
+		for _, tr := range transports {
+			rs := res[key{tr, loss}]
+			if len(rs) == 0 {
+				continue
+			}
+			var g []float64
+			var all result
+			for _, r := range rs {
+				g = append(g, r.goodput)
+				all.idle = append(all.idle, r.idle...)
+				all.load = append(all.load, r.load...)
+				all.idleSent += r.idleSent
+				all.loadSent += r.loadSent
+			}
+			slices.Sort(g)
+			fmt.Printf("%-6s %-7s %-24s %-28s %s\n", fmt.Sprintf("%.1f%%", loss*100), tr,
+				fmt.Sprintf("%5.1f  %.1f", g[len(g)/2], g),
+				latency(all.idle, all.idleSent), latency(all.load, all.loadSent))
+		}
+	}
+}
+
+func latency(d []time.Duration, sent int) string {
+	if len(d) == 0 {
+		return "-"
+	}
+	slices.Sort(d)
+	ms := func(q float64) float64 { return float64(d[int(q*float64(len(d)-1))].Microseconds()) / 1000 }
+	return fmt.Sprintf("%.0f/%.0f/%.0f (%.1f%%)", ms(.5), ms(.99), ms(1), 100*(1-float64(len(d))/float64(sent)))
+}
+
+func emulate(transport string, loss float64, seed uint64) (result, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server, client, err := netem.NewPair(ctx, underServer, underClient, netem.Config{
+		Mbps: *mbps, Delay: *rtt / 2, Loss: loss, Buffer: *rtt, Seed: seed, RACK: *rack,
+	})
+	if err != nil {
+		return result{}, err
+	}
+
+	if transport == "tcp" {
+		l, err := server.ListenTCP(5001)
+		if err != nil {
+			return result{}, err
+		}
+		g, err := bulk(client.DialContext, l, *duration)
+		return result{goodput: g}, err
+	}
+
+	var sb, cb conn.Bind
+	endpoint := netip.AddrPortFrom(underServer, 51820).String()
+	if transport == "udp" {
+		sb, cb = &udpBind{host: server}, &udpBind{host: client}
+	} else {
+		srvTLS, cliTLS, err := selfcert.ForTest(underServer.String())
+		if err != nil {
+			return result{}, err
+		}
+		l, err := server.ListenTCP(443)
+		if err != nil {
+			return result{}, err
+		}
+		pc, err := server.ListenUDP(443)
+		if err != nil {
+			return result{}, err
+		}
+		b := httpbind.New(httpbind.Options{})
+		go httpbind.Serve(ctx, l, pc, srvTLS, b)
+		sb, cb = b, httpbind.New(httpbind.Options{
+			TLSConfig: cliTLS,
+			DialTCP:   client.DialContext,
+			ListenUDP: func() (net.PacketConn, error) { return client.ListenUDP(0) },
+		})
+		endpoint = fmt.Sprintf("%s://%s/", transport, underServer)
+	}
+	p, err := wgtest.NewPair(sb, cb, endpoint, *mtu)
+	if err != nil {
+		return result{}, err
+	}
+	defer p.ClientDev.Down()
+	defer p.ServerDev.Down()
+
+	probe, err := newProbe(p)
+	if err != nil {
+		return result{}, err
+	}
+	probe.run(2 * time.Second) // bring the tunnel up; discard
+	var r result
+	r.idle, r.idleSent = probe.run(5 * time.Second)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.load, r.loadSent = probe.run(*duration)
+	}()
+	r.goodput, err = tunnelBulk(p)
+	<-done
+	return r, err
+}
+
+func tunnelBulk(p *wgtest.Pair) (float64, error) {
+	l, err := p.Server.ListenTCPAddrPort(netip.AddrPortFrom(wgtest.ServerIP, 5001))
+	if err != nil {
+		return 0, err
+	}
+	return bulk(p.Client.DialContext, l, *duration)
+}
+
+// bulk sends one TCP stream to l for d and returns the receiver's rate in
+// Mbit/s, not counting the first second.
+func bulk(dial func(context.Context, string, string) (net.Conn, error), l net.Listener, d time.Duration) (float64, error) {
+	defer l.Close()
+	var n atomic.Int64
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 256<<10)
+		for {
+			k, err := c.Read(buf)
+			n.Add(int64(k))
+			if err != nil {
+				return
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	c, err := dial(ctx, "tcp", l.Addr().String())
+	if err != nil {
+		return 0, err
+	}
+	go func() {
+		buf := make([]byte, 64<<10)
+		for {
+			if _, err := c.Write(buf); err != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(time.Second)
+	n0, t0 := n.Load(), time.Now()
+	time.Sleep(d - time.Second)
+	rate := float64(n.Load()-n0) * 8 / 1e6 / time.Since(t0).Seconds()
+	c.SetDeadline(time.Now())
+	c.Close()
+	return rate, nil
+}
+
+// probe sends small timestamped datagrams through the tunnel. Sender and
+// receiver share a clock, so it measures true one-way delay.
+type probe struct {
+	c     net.Conn
+	epoch time.Time
+	mu    sync.Mutex
+	round uint32
+	got   []time.Duration
+}
+
+func newProbe(p *wgtest.Pair) (*probe, error) {
+	addr := netip.AddrPortFrom(wgtest.ServerIP, 5002)
+	s, err := p.Server.ListenUDPAddrPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	c, err := p.Client.DialUDPAddrPort(netip.AddrPort{}, addr)
+	if err != nil {
+		return nil, err
+	}
+	pr := &probe{c: c, epoch: time.Now()}
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, err := io.ReadAtLeast(s, buf, 12); err != nil {
+				return
+			}
+			now := time.Since(pr.epoch)
+			pr.mu.Lock()
+			if binary.BigEndian.Uint32(buf) == pr.round {
+				pr.got = append(pr.got, now-time.Duration(binary.BigEndian.Uint64(buf[4:])))
+			}
+			pr.mu.Unlock()
+		}
+	}()
+	return pr, nil
+}
+
+func (p *probe) run(d time.Duration) ([]time.Duration, int) {
+	p.mu.Lock()
+	p.round++
+	p.got = nil
+	msg := make([]byte, 200)
+	binary.BigEndian.PutUint32(msg, p.round)
+	p.mu.Unlock()
+
+	sent := 0
+	t := time.NewTicker(10 * time.Millisecond)
+	defer t.Stop()
+	for start := time.Now(); time.Since(start) < d; sent++ {
+		<-t.C
+		binary.BigEndian.PutUint64(msg[4:], uint64(time.Since(p.epoch)))
+		p.c.Write(msg)
+	}
+	time.Sleep(time.Second) // stragglers
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.got, sent
+}
+
+// udpBind is a minimal conn.Bind for UDP on an emulated host.
+type udpBind struct {
+	host *netem.Host
+	mu   sync.Mutex
+	c    net.PacketConn
+}
+
+func (b *udpBind) Open(uint16) ([]conn.ReceiveFunc, uint16, error) {
+	c, err := b.host.ListenUDP(51820)
+	if err != nil {
+		return nil, 0, err
+	}
+	b.mu.Lock()
+	b.c = c
+	b.mu.Unlock()
+	return []conn.ReceiveFunc{func(p [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+		n, from, err := c.ReadFrom(p[0])
+		if err != nil {
+			return 0, net.ErrClosed
+		}
+		sizes[0], eps[0] = n, &conn.StdNetEndpoint{AddrPort: from.(*net.UDPAddr).AddrPort()}
+		return 1, nil
+	}}, 51820, nil
+}
+
+func (b *udpBind) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.c != nil {
+		b.c.Close()
+		b.c = nil
+	}
+	return nil
+}
+
+func (b *udpBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	b.mu.Lock()
+	c := b.c
+	b.mu.Unlock()
+	if c == nil {
+		return net.ErrClosed
+	}
+	to := net.UDPAddrFromAddrPort(ep.(*conn.StdNetEndpoint).AddrPort)
+	for _, p := range bufs {
+		if _, err := c.WriteTo(p, to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *udpBind) SetMark(uint32) error { return nil }
+func (b *udpBind) BatchSize() int       { return 1 }
+func (b *udpBind) ParseEndpoint(s string) (conn.Endpoint, error) {
+	ap, err := netip.ParseAddrPort(s)
+	return &conn.StdNetEndpoint{AddrPort: ap}, err
+}

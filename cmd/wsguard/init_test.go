@@ -86,21 +86,21 @@ func TestInitBehindProxy(t *testing.T) {
 	os.WriteFile(cert, certPEM, 0o600)
 	os.WriteFile(key, keyPEM, 0o600)
 
-	if out, err := answer(dir, "1", "4", "2001:db8::1", "", "2", cert, cert, key, "", "", "2", "2", "bad", "9.9.9.9"); err != nil {
+	if out, err := answer(dir, "1", "4", "2001:db8::1", "", "2", cert, cert, key, "", "", "2", "2", "bad", "9.9.9.9", "fd00:9::/64"); err != nil {
 		t.Fatal(err, out)
 	}
 	c, err := config.Parse(strings.NewReader(read(t, dir, "server.conf")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.H2 || !c.H3 || c.Listen != ":443" || c.ProxyListen != "127.0.0.1:8080" || c.Cert != cert || c.Key != key || len(c.Peers) != 2 {
+	if c.H2 || !c.H3 || c.Listen != ":443" || c.ProxyListen != "127.0.0.1:8080" || c.Cert != cert || c.Key != key || len(c.Peers) != 2 || !c.NAT || c.Peers[1].AllowedIPs[1].String() != "fd00:9::3/128" {
 		t.Errorf("%+v", c)
 	}
 	c, err = config.Parse(strings.NewReader(read(t, dir, "client2.conf")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e := c.Peers[0].Endpoint; !strings.HasPrefix(e, "https://[2001:db8::1]/") || c.CertSHA256 == "" || len(c.DNS) != 1 || len(c.Peers[0].AllowedIPs) != 2 || c.Addresses[0].String() != "10.9.0.3/24" {
+	if e := c.Peers[0].Endpoint; !strings.HasPrefix(e, "https://[2001:db8::1]/") || c.CertSHA256 == "" || len(c.DNS) != 1 || len(c.Peers[0].AllowedIPs) != 2 || len(c.Addresses) != 2 || c.Addresses[0].String() != "10.9.0.3/24" || c.Addresses[1].String() != "fd00:9::3/64" {
 		t.Errorf("%+v", c)
 	}
 

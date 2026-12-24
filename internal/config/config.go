@@ -21,7 +21,9 @@ type Config struct {
 	MTU        int
 	DNS        []netip.Addr
 	NAT        bool // server: give clients access to the internet
-	Peers      []Peer
+	// Client with a full tunnel: replies from these local UDP ports stay outside.
+	DirectUDPPorts []PortRange
+	Peers          []Peer
 
 	// Client and server.
 	Token string
@@ -31,6 +33,15 @@ type Config struct {
 	// ProxyListen accepts cleartext HTTP from a reverse proxy.
 	Listen, ProxyListen, Path, Cert, Key string
 	H2, H3                               bool
+}
+
+type PortRange struct{ First, Last uint16 }
+
+func (r PortRange) String() string {
+	if r.First == r.Last {
+		return strconv.Itoa(int(r.First))
+	}
+	return fmt.Sprintf("%d-%d", r.First, r.Last)
 }
 
 type Peer struct {
@@ -114,6 +125,19 @@ func (c *Config) set(k, v string) (err error) {
 		c.NAT = v == "yes"
 		if v != "yes" && v != "no" {
 			err = errors.New(`must be "yes" or "no"`)
+		}
+	case "directudpports":
+		for _, f := range strings.Split(v, ",") {
+			first, last, ok := strings.Cut(strings.TrimSpace(f), "-")
+			if !ok {
+				last = first
+			}
+			a, err1 := strconv.ParseUint(first, 10, 16)
+			b, err2 := strconv.ParseUint(last, 10, 16)
+			if err1 != nil || err2 != nil || a == 0 || b < a {
+				return errors.New("must be like 53, 27000-27100")
+			}
+			c.DirectUDPPorts = append(c.DirectUDPPorts, PortRange{uint16(a), uint16(b)})
 		}
 	case "token":
 		c.Token = v

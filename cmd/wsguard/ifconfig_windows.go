@@ -1,27 +1,42 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"log"
 	"net/netip"
 
 	"github.com/K4NAgod/wsguard/internal/config"
+	"github.com/K4NAgod/wsguard/internal/usernat"
+	"golang.zx2c4.com/wireguard/tun"
 )
+
+// withNAT gives clients access to the internet from within this process. Windows
+// allows only one NAT network for each machine, which Hyper-V or Docker may need.
+func withNAT(dev tun.Device, cfg *config.Config) (tun.Device, error) {
+	inside := cfg.Addresses
+	for _, p := range cfg.Peers {
+		inside = append(inside, p.AllowedIPs...)
+	}
+	return usernat.New(dev, usernat.Options{Tunnel: inside, Ping: ping})
+}
 
 // configureInterface needs no undo: Windows drops all of this with the interface.
 func configureInterface(name string, cfg *config.Config, direct, around []netip.Prefix) (undo func(), err error) {
 	undo = func() {}
-	if cfg.NAT {
-		return undo, errors.New("NAT is only implemented for Linux")
+	if len(cfg.DirectUDPPorts) > 0 {
+		log.Print("warning: DirectUDPPorts only works on Linux")
 	}
 	families := map[string]bool{}
-	for _, a := range cfg.Addresses {
+	for i, a := range cfg.Addresses {
 		f := family(a.Addr())
-		families[f] = true
 		if err := command("netsh", "interface", f, "add", "address", name, a.String(), "store=active"); err != nil {
-			return undo, err
+			if a.Addr().Is4() || i == 0 {
+				return undo, err
+			}
+			log.Printf("warning: the tunnel has no IPv6: %v", err) // it is probably disabled
+			continue
 		}
+		families[f] = true
 	}
 	for f := range families {
 		if err := command("netsh", "interface", f, "set", "subinterface", name, fmt.Sprintf("mtu=%d", cfg.MTU), "store=active"); err != nil {

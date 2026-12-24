@@ -165,6 +165,14 @@ func up(ctx context.Context, file string, verbose bool, started func()) error {
 			log.Print("warning: IPv6 does not use the tunnel; add ::/0 to AllowedIPs to change that")
 		}
 	}
+	if cfg.NAT {
+		nat, err := withNAT(dev, cfg)
+		if err != nil {
+			dev.Close()
+			return err
+		}
+		dev = nat
+	}
 	undo := func() {}
 	defer func() { undo() }()
 	return run(ctx, cfg, opts, dev, logger, func() (err error) {

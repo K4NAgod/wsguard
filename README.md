@@ -96,7 +96,7 @@ wsguard up client.conf
 用 `wsguard init` 生成服务端配置时选择“全部流量”即可。已有的配置这样改：
 
 ```
-# 服务端 [Interface]，仅 Linux
+# 服务端 [Interface]
 NAT = yes
 
 # 客户端 [Interface]
@@ -107,10 +107,13 @@ AllowedIPs = 0.0.0.0/0, ::/0
 
 - **服务器地址自动绕过隧道。** 做法是标记或绑定隧道自己的连接，而不是给服务器 IP 加路由，所以 CDN 更换 IP 时不受影响，同一 IP 上的其他网站也仍然走隧道。Linux 用 fwmark 和策略路由，Windows 把连接绑定到能到达服务器的物理网卡。
 - **断线时流量不会改走直连。** 程序正常退出后，路由恢复原样。
-- **局域网和已有的入站连接不受影响。** Linux 客户端上，从外部连进来的 SSH 等连接仍从原网卡回复。
-- **IPv6**：隧道没有 IPv6 地址时，写上 `::/0` 可以避免 IPv6 流量绕过隧道泄漏；Linux 上会立即拒绝，程序随即改用 IPv4。
+- **局域网和入站连接照常工作。** 从外部连进来的 SSH、网站等仍从原网卡回复。Linux 上，Docker 映射的端口和其他端口转发也一样（需要 iptables 或 nft），容器自己发起的连接仍走隧道。
+- **UDP 服务的例外**：有些 UDP 服务回复时不指定源地址，系统会把回复送进隧道。在 Linux 客户端的 `[Interface]` 中列出它们的端口即可，例如 `DirectUDPPorts = 53, 27000-27100`。这些端口发出的所有数据都不经过隧道。Windows 不支持这一项。
+- 如果自己配置过优先级数字大于 29540 的 `ip rule`，隧道的规则会先生效。
+- **IPv6**：服务器有公网 IPv6 时，可以给隧道加上 IPv6 网段，让客户端访问 IPv6 网站；已有的配置用 `wsguard config` 的“隧道 IPv6 网段”添加。隧道没有 IPv6 地址时，写上 `::/0` 可以避免 IPv6 流量绕过隧道泄漏；Linux 上会立即拒绝，程序随即改用 IPv4。
 - **DNS**：Linux 需要 systemd-resolved 或 resolvconf，否则只给出警告。Windows 可能同时向其他网卡的 DNS 服务器查询，不能保证完全没有 DNS 泄漏。
-- **服务端 NAT** 只支持 IPv4，使用 iptables，没有时用 nft。它会打开系统的 IP 转发，退出时删除规则，但不关闭转发。
+- **Linux 服务端的 NAT** 使用 iptables 和 ip6tables，没有时用 nft。它会打开系统的 IP 转发，退出时删除规则，但不关闭转发。打开 IPv6 转发时，会把靠路由通告上网的网卡设为 `accept_ra=2`，否则服务器会丢失自己的 IPv6 默认路由。
+- **Windows 服务端的 NAT** 在程序内部完成，不修改系统的转发和 NAT 设置，不会与 Hyper-V 或 Docker 冲突。它支持 TCP、UDP 和 ping，CPU 占用比系统 NAT 高。客户端可以访问服务器所在的局域网，但访问服务器自己的地址时仍受 Windows 防火墙限制。
 - Linux 客户端需要完整的 iproute2，BusyBox 自带的 `ip` 不够。
 
 ## 反向代理与 CDN
@@ -136,6 +139,7 @@ Protocols = h3
 - `httpbind/`：wireguard-go 的 `conn.Bind` 实现，可以单独嵌入其他程序。服务端是一个 `http.Handler`。
 - `cmd/wsguard/`：命令行程序。
 - `cmd/bench/`：性能对比，全部在进程内完成，不需要特权。
+- `internal/usernat/`：Windows 服务端用的用户态 NAT，基于 gVisor。
 - `internal/netem/`：基于 gVisor 的限速、延迟、丢包链路模拟。
 
 ## 实测

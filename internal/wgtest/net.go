@@ -14,40 +14,51 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
-// Net is an IPv4 host behind an in-memory TUN device. It stands in for
+// Net is a host with one address behind an in-memory TUN device. It stands in for
 // wireguard-go's tun/netstack, which does not build with current gVisor versions.
-type Net struct{ stack *stack.Stack }
+type Net struct {
+	stack *stack.Stack
+	proto tcpip.NetworkProtocolNumber
+}
 
 // NewTUN returns a TUN device and the host with address ip on its other side.
 func NewTUN(ip netip.Addr, mtu int) (tun.Device, *Net, error) {
 	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 		HandleLocal:        true,
 	})
 	sack := tcpip.TCPSACKEnabled(true)
-	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack); err != nil {
-		return nil, nil, fmt.Errorf("tcp option: %v", err)
+	recovery := tcpip.TCPRecovery(0) // RACK can hang, see package usernat
+	for _, opt := range []tcpip.SettableTransportProtocolOption{&sack, &recovery} {
+		if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, opt); err != nil {
+			return nil, nil, fmt.Errorf("tcp option: %v", err)
+		}
 	}
 	ep := channel.New(1024, uint32(mtu), "")
 	if err := s.CreateNIC(1, ep); err != nil {
 		return nil, nil, fmt.Errorf("create NIC: %v", err)
 	}
-	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(ip, 32)}
+	proto, all := ipv4.ProtocolNumber, header.IPv4EmptySubnet
+	if ip.Is6() {
+		proto, all = ipv6.ProtocolNumber, header.IPv6EmptySubnet
+	}
+	addr := tcpip.ProtocolAddress{Protocol: proto, AddressWithPrefix: netip.PrefixFrom(ip, ip.BitLen())}
 	if err := s.AddProtocolAddress(1, addr, stack.AddressProperties{}); err != nil {
 		return nil, nil, fmt.Errorf("add address: %v", err)
 	}
-	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
+	s.AddRoute(tcpip.Route{Destination: all, NIC: 1})
 
 	d := &memTUN{ep: ep, stack: s, mtu: mtu, events: make(chan tun.Event, 1)}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.events <- tun.EventUp
-	return d, &Net{s}, nil
+	return d, &Net{s, proto}, nil
 }
 
 func full(ap netip.AddrPort) *tcpip.FullAddress {
@@ -55,19 +66,19 @@ func full(ap netip.AddrPort) *tcpip.FullAddress {
 }
 
 func (n *Net) DialTCP(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
-	return gonet.DialContextTCP(ctx, n.stack, *full(to), ipv4.ProtocolNumber)
+	return gonet.DialContextTCP(ctx, n.stack, *full(to), n.proto)
 }
 
 func (n *Net) ListenTCP(at netip.AddrPort) (net.Listener, error) {
-	return gonet.ListenTCP(n.stack, *full(at), ipv4.ProtocolNumber)
+	return gonet.ListenTCP(n.stack, *full(at), n.proto)
 }
 
 func (n *Net) DialUDP(to netip.AddrPort) (*gonet.UDPConn, error) {
-	return gonet.DialUDP(n.stack, nil, full(to), ipv4.ProtocolNumber)
+	return gonet.DialUDP(n.stack, nil, full(to), n.proto)
 }
 
 func (n *Net) ListenUDP(at netip.AddrPort) (*gonet.UDPConn, error) {
-	return gonet.DialUDP(n.stack, full(at), nil, ipv4.ProtocolNumber)
+	return gonet.DialUDP(n.stack, full(at), nil, n.proto)
 }
 
 type memTUN struct {
@@ -99,8 +110,12 @@ func (d *memTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 
 func (d *memTUN) Write(bufs [][]byte, offset int) (int, error) {
 	for _, b := range bufs {
+		proto := ipv4.ProtocolNumber
+		if b[offset]>>4 == 6 {
+			proto = ipv6.ProtocolNumber
+		}
 		pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(b[offset:])})
-		d.ep.InjectInbound(ipv4.ProtocolNumber, pkb)
+		d.ep.InjectInbound(proto, pkb)
 		pkb.DecRef()
 	}
 	return len(bufs), nil

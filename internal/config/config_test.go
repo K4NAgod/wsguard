@@ -18,6 +18,7 @@ Key = k.pem
 Path = /tunnel
 DNS = 1.1.1.1, ::1
 NAT = yes
+DirectUDPPorts = 53, 5000-5010
 
 [Peer]
 PublicKey = ` + k + `
@@ -36,7 +37,7 @@ PersistentKeepalive = 25
 	if got := c.UAPI(); got != want {
 		t.Errorf("UAPI:\n%s\nwant:\n%s", got, want)
 	}
-	if c.Listen != ":443" || c.Path != "/tunnel" || len(c.Addresses) != 2 || len(c.DNS) != 2 || !c.NAT || c.Addresses[1].Bits() != 128 {
+	if c.Listen != ":443" || c.Path != "/tunnel" || len(c.Addresses) != 2 || len(c.DNS) != 2 || len(c.DirectUDPPorts) != 2 || c.DirectUDPPorts[1].String() != "5000-5010" || !c.NAT || c.Addresses[1].Bits() != 128 {
 		t.Errorf("parsed %+v", c)
 	}
 }

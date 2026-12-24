@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -18,7 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -134,14 +134,13 @@ func (w *wizard) server() {
 		}
 		return nil
 	}))
-	allowed, dns := subnet.String(), ""
+	allowed, dns, v6 := subnet.String(), "", netip.Prefix{}
 	if w.choose("客户端的哪些流量经过隧道", "只有隧道网段，用于访问服务器和其他客户端", "全部流量（全局代理），经这台服务器上网") == 1 {
 		allowed = everything
 		dns = w.askDNS()
-		if runtime.GOOS == "windows" {
-			w.notes = append(w.notes, "Windows 服务端不会自动设置 NAT，需要自行配置，客户端才能经它上网。")
-		} else {
-			conf.WriteString("NAT = yes\n")
+		conf.WriteString("NAT = yes\n")
+		if subnet.Addr().Is4() {
+			v6 = w.askIPv6()
 		}
 	}
 	if w.err != nil {
@@ -150,15 +149,17 @@ func (w *wizard) server() {
 
 	priv, pub := newKeyPair()
 	addr := subnet.Addr().Next()
+	own, _ := addresses(addr, subnet, v6)
 	endpoint := scheme + "://" + authority(host, port) + path
 	// The comment tells the config command what to write for further clients.
-	server := fmt.Sprintf("[Interface]\n# ClientEndpoint = %s\nPrivateKey = %s\nAddress = %s/%d\n%sPath = %s\nToken = %s\n",
-		endpoint, priv, addr, subnet.Bits(), conf.String(), path, token)
+	server := fmt.Sprintf("[Interface]\n# ClientEndpoint = %s\nPrivateKey = %s\nAddress = %s\n%sPath = %s\nToken = %s\n",
+		endpoint, priv, own, conf.String(), path, token)
 	for i := range count {
 		cpriv, cpub := newKeyPair()
 		addr = addr.Next()
-		server += fmt.Sprintf("\n# client%d\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/%d\n", i+1, cpub, addr, addr.BitLen())
-		w.files[fmt.Sprintf("client%d.conf", i+1)] = clientConf(cpriv, netip.PrefixFrom(addr, subnet.Bits()), token, pin, dns, pub, allowed, endpoint)
+		iface, single := addresses(addr, subnet, v6)
+		server += fmt.Sprintf("\n# client%d\n[Peer]\nPublicKey = %s\nAllowedIPs = %s\n", i+1, cpub, single)
+		w.files[fmt.Sprintf("client%d.conf", i+1)] = clientConf(cpriv, iface, token, pin, dns, pub, allowed, endpoint)
 	}
 	w.files["server.conf"] = server
 
@@ -239,8 +240,71 @@ func (w *wizard) askDNS() string {
 	return dns
 }
 
+// askIPv6 returns the zero prefix if the tunnel shall have no IPv6.
+func (w *wizard) askIPv6() (p netip.Prefix) {
+	def := "-"
+	if hasIPv6() {
+		def = randomIPv6().String()
+	}
+	s := w.ask("隧道的 IPv6 网段（客户端经它访问 IPv6 网站，填 - 表示不用）", def, func(s string) error {
+		if s == "-" {
+			return nil
+		}
+		return checkIPv6Subnet(s)
+	})
+	if s != "-" && w.err == nil {
+		p = netip.MustParsePrefix(s).Masked()
+	}
+	return p
+}
+
+func checkIPv6Subnet(s string) error {
+	if p, err := netip.ParsePrefix(s); err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() > 96 {
+		return errors.New("格式应为 fd12:3456:789a::/64，前缀长度最大 96")
+	}
+	return nil
+}
+
+// randomIPv6 returns a private network that is most likely unique (RFC 4193).
+func randomIPv6() netip.Prefix {
+	a := [16]byte{0xfd}
+	rand.Read(a[1:6])
+	return netip.PrefixFrom(netip.AddrFrom16(a), 64)
+}
+
+// hasIPv6 reports whether this machine has a public IPv6 address.
+func hasIPv6() bool {
+	addrs, _ := net.InterfaceAddrs()
+	public := netip.MustParsePrefix("2000::/3")
+	return slices.ContainsFunc(addrs, func(a net.Addr) bool {
+		p, err := netip.ParsePrefix(a.String())
+		return err == nil && public.Contains(p.Addr())
+	})
+}
+
+// addresses returns the Address of a machine with address a in subnet, and the
+// AllowedIPs for it. With a valid v6 both include its IPv6 address.
+func addresses(a netip.Addr, subnet, v6 netip.Prefix) (iface, single string) {
+	iface = netip.PrefixFrom(a, subnet.Bits()).String()
+	single = netip.PrefixFrom(a, a.BitLen()).String()
+	if v6.IsValid() {
+		b := matching(a, subnet, v6)
+		iface += ", " + netip.PrefixFrom(b, v6.Bits()).String()
+		single += ", " + netip.PrefixFrom(b, 128).String()
+	}
+	return iface, single
+}
+
+// matching returns the address in v6 with the same position as a in the IPv4
+// network from.
+func matching(a netip.Addr, from, v6 netip.Prefix) netip.Addr {
+	a4, first, b := a.As4(), from.Masked().Addr().As4(), v6.Masked().Addr().As16()
+	binary.BigEndian.PutUint32(b[12:], binary.BigEndian.Uint32(a4[:])-binary.BigEndian.Uint32(first[:]))
+	return netip.AddrFrom16(b)
+}
+
 // clientConf returns a client's configuration file. token, pin and dns can be empty.
-func clientConf(priv string, addr netip.Prefix, token, pin, dns, serverPub, allowed, endpoint string) string {
+func clientConf(priv, addr, token, pin, dns, serverPub, allowed, endpoint string) string {
 	s := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = %s\n", priv, addr)
 	if token != "" {
 		s += "Token = " + token + "\n"
@@ -296,7 +360,7 @@ func (w *wizard) client() {
 		return
 	}
 	priv, mine := newKeyPair()
-	w.files["client.conf"] = clientConf(priv, addr, token, pin, dns, pub, allowed, endpoint)
+	w.files["client.conf"] = clientConf(priv, addr.String(), token, pin, dns, pub, allowed, endpoint)
 	w.notes = append(w.notes,
 		fmt.Sprintf("服务端必须登记这台机器，否则握手会失败：在服务器上运行 wsguard config，选“添加客户端”并填写下面的公钥和地址；\n或在服务端配置的末尾加入这几行。之后重启服务端。\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/%d", mine, addr.Addr(), addr.Addr().BitLen()),
 		"启动："+w.command("client.conf"))

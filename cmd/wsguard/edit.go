@@ -161,15 +161,31 @@ func (e *editor) show() {
 	e.say("\n本机公钥（对端 [Peer] 的 PublicKey 必须与它相同）：%s", publicKey(e.cfg.PrivateKey))
 }
 
-const certificateItem = "TLS 证书"
+const (
+	certificateItem = "TLS 证书"
+	ipv6Item        = "隧道 IPv6 网段"
+)
+
+// ipv6 returns the IPv6 network of the tunnel, or the zero prefix.
+func (e *editor) ipv6() netip.Prefix {
+	for _, a := range e.cfg.Addresses {
+		if a.Addr().Is6() {
+			return a.Masked()
+		}
+	}
+	return netip.Prefix{}
+}
 
 func (e *editor) change() {
 	header := e.c.iface()
 	keys := []string{"Address", "MTU", "Token"}
 	if e.server() {
 		keys = append(keys, "Listen", "ProxyListen", "Protocols", "Path", certificateItem, "NAT")
+		if e.cfg.Addresses[0].Addr().Is4() {
+			keys = append(keys, ipv6Item)
+		}
 	} else {
-		keys = append(keys, "CertSHA256", "DNS")
+		keys = append(keys, "CertSHA256", "DNS", "DirectUDPPorts")
 	}
 	split := len(keys) // the rest belong to the peer
 	peers := e.c.peers()
@@ -201,6 +217,10 @@ func (e *editor) change() {
 		switch {
 		case k == certificateItem:
 			v = e.cfg.Cert
+		case k == ipv6Item:
+			if v = "（无）"; e.ipv6().IsValid() {
+				v = e.ipv6().String()
+			}
 		case k == "Token" && v != "":
 			v = "（已设置）"
 		}
@@ -216,6 +236,10 @@ func (e *editor) change() {
 	key, header := keys[n], section(n)
 	if key == certificateItem {
 		e.changeCertificate()
+		return
+	}
+	if key == ipv6Item {
+		e.changeIPv6()
 		return
 	}
 
@@ -400,6 +424,59 @@ func (e *editor) changeCertificate() {
 	e.stage()
 }
 
+// changeIPv6 gives everyone in the tunnel an IPv6 address that matches the IPv4
+// address, or takes these away.
+func (e *editor) changeIPv6() {
+	s := e.ask("新的 IPv6 网段（回车不变，- 去掉，random 随机生成）", "", func(s string) error {
+		if s == "" || s == "-" || s == "random" {
+			return nil
+		}
+		return checkIPv6Subnet(s)
+	})
+	if e.err != nil || s == "" {
+		return
+	}
+	subnet, before, after := e.cfg.Addresses[0], e.ipv6(), netip.Prefix{}
+	switch s {
+	case "-":
+	case "random":
+		after = randomIPv6()
+	default:
+		after = netip.MustParsePrefix(s).Masked()
+	}
+	change := func(list []netip.Prefix, single bool) string {
+		var out []string
+		added := false
+		for _, p := range list {
+			if before.IsValid() && before.Contains(p.Addr()) {
+				continue
+			}
+			out = append(out, p.String())
+			if after.IsValid() && !added && subnet.Contains(p.Addr()) {
+				added = true
+				bits := after.Bits()
+				if single {
+					bits = 128
+				}
+				out = append(out, netip.PrefixFrom(matching(p.Addr(), subnet, after), bits).String())
+			}
+		}
+		return strings.Join(out, ", ")
+	}
+	e.noteClients(e.eachClient(func(c confFile) confFile {
+		cfg, err := parse(c)
+		if err != nil {
+			return c
+		}
+		return c.set(c.iface(), "Address", change(cfg.Addresses, false))
+	}))
+	for i, p := range e.cfg.Peers { // the number of lines may change
+		e.c = e.c.set(e.c.peers()[i], "AllowedIPs", change(p.AllowedIPs, true))
+	}
+	e.c = e.c.set(e.c.iface(), "Address", change(e.cfg.Addresses, false))
+	e.stage()
+}
+
 // endpoint returns the URL for clients, and asks for it if no file has it.
 func (e *editor) endpoint() string {
 	if s := e.c.get(e.c.iface(), clientEndpoint); checkEndpoint(s) == nil {
@@ -499,7 +576,11 @@ func (e *editor) addClient() {
 		return
 	}
 	addr := netip.MustParseAddr(text)
-	subnet := e.cfg.Addresses[0]
+	subnet, v6 := e.cfg.Addresses[0], e.ipv6()
+	if !addr.Is4() || v6.IsValid() && e.used(matching(addr, subnet, v6)) {
+		v6 = netip.Prefix{}
+	}
+	iface, single := addresses(addr, subnet, v6)
 	if generate {
 		endpoint := e.endpoint()
 		if e.err != nil {
@@ -516,12 +597,12 @@ func (e *editor) addClient() {
 		if e.err != nil {
 			return
 		}
-		e.files[name+".conf"] = clientConf(priv, netip.PrefixFrom(addr, subnet.Bits()), e.cfg.Token, pin, dns, publicKey(e.cfg.PrivateKey), allowed, endpoint)
+		e.files[name+".conf"] = clientConf(priv, iface, e.cfg.Token, pin, dns, publicKey(e.cfg.PrivateKey), allowed, endpoint)
 		e.notes = append(e.notes, fmt.Sprintf("把 %s 安全地传到那台设备。它含有私钥，只能给一台设备用。", filepath.Join(e.dir, name+".conf")))
 	} else {
-		e.notes = append(e.notes, fmt.Sprintf("请确认客户端配置中：Address = %s/%d，[Peer] 的 PublicKey = %s", addr, subnet.Bits(), publicKey(e.cfg.PrivateKey)))
+		e.notes = append(e.notes, fmt.Sprintf("请确认客户端配置中：Address = %s，[Peer] 的 PublicKey = %s", iface, publicKey(e.cfg.PrivateKey)))
 	}
-	e.c = append(e.c, "", "# "+name, "[Peer]", "PublicKey = "+pub, fmt.Sprintf("AllowedIPs = %s/%d", addr, addr.BitLen()))
+	e.c = append(e.c, "", "# "+name, "[Peer]", "PublicKey = "+pub, "AllowedIPs = "+single)
 	e.stage()
 }
 

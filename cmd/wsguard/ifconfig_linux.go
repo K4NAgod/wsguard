@@ -8,12 +8,18 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/K4NAgod/wsguard/internal/config"
+	"golang.zx2c4.com/wireguard/tun"
 )
+
+// withNAT is for systems where configureInterface does not set up NAT.
+func withNAT(dev tun.Device, _ *config.Config) (tun.Device, error) { return dev, nil }
 
 func configureInterface(name string, cfg *config.Config, direct, around []netip.Prefix) (undo func(), err error) {
 	var undos []func()
@@ -22,28 +28,37 @@ func configureInterface(name string, cfg *config.Config, direct, around []netip.
 			undos[i]()
 		}
 	}
-	for _, a := range cfg.Addresses {
+	var addrs []netip.Prefix
+	for i, a := range cfg.Addresses {
 		if err := command("ip", "address", "add", a.String(), "dev", name); err != nil {
-			return undo, err
+			if a.Addr().Is4() || i == 0 {
+				return undo, err
+			}
+			log.Printf("warning: the tunnel has no IPv6: %v", err) // it is probably disabled
+			continue
 		}
+		addrs = append(addrs, a)
 	}
 	if err := command("ip", "link", "set", name, "up"); err != nil {
 		return undo, err
 	}
 	for _, r := range direct {
+		if !hasFamily(addrs, r.Addr()) && hasFamily(cfg.Addresses, r.Addr()) {
+			continue // warned above
+		}
 		if err := command("ip", "route", "add", r.String(), "dev", name); err != nil {
 			return undo, err
 		}
 	}
 	if len(around) > 0 {
-		stop, err := routeAround(name, cfg.Addresses, around)
+		stop, err := routeAround(name, addrs, around, cfg.DirectUDPPorts)
 		undos = append(undos, stop)
 		if err != nil {
 			return undo, err
 		}
 	}
 	if cfg.NAT {
-		stop, err := enableNAT(name, cfg.Addresses)
+		stop, err := enableNAT(name, addrs)
 		undos = append(undos, stop)
 		if err != nil {
 			return undo, err
@@ -55,11 +70,17 @@ func configureInterface(name string, cfg *config.Config, direct, around []netip.
 	return undo, nil
 }
 
+func hasFamily(prefixes []netip.Prefix, a netip.Addr) bool {
+	return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Addr().Is4() == a.Is4() })
+}
+
 // Policy routing for prefixes that contain the server. The rules, in order:
 //
 //	from <address of another interface>    main table: replies to connections that
 //	                                       came in from outside, such as SSH
-//	marked                                 main table: the tunnel's own packets
+//	from <DirectUDPPorts>                  main table: such replies without an address
+//	marked                                 main table: the tunnel's own packets, and
+//	                                       replies from behind port forwardings
 //	everything                             main table, but not its default route
 //	everything                             our table, which leads into the tunnel
 //
@@ -73,15 +94,12 @@ const (
 	prefTunnel = 29543
 )
 
-func routeAround(name string, addrs, around []netip.Prefix) (stop func(), err error) {
+func routeAround(name string, addrs, around []netip.Prefix, udpPorts []config.PortRange) (stop func(), err error) {
 	table := strconv.Itoa(routeMark)
 	var families []string
 	for _, f := range []string{"-4", "-6"} {
 		is := func(p netip.Prefix) bool { return p.Addr().Is4() == (f == "-4") }
-		own := false
-		for _, a := range addrs {
-			own = own || is(a)
-		}
+		own := slices.ContainsFunc(addrs, is)
 		var cmds [][]string
 		for _, r := range around {
 			if !is(r) {
@@ -115,11 +133,13 @@ func routeAround(name string, addrs, around []netip.Prefix) (stop func(), err er
 		}
 	}
 
-	done := make(chan struct{})
+	var undos []func()
 	stop = func() {
-		close(done)
 		for _, f := range families {
 			clearRules(f)
+		}
+		for _, u := range undos {
+			u()
 		}
 	}
 	if err != nil {
@@ -127,6 +147,18 @@ func routeAround(name string, addrs, around []netip.Prefix) (stop func(), err er
 	}
 	s := sources{tunnel: name, have: map[netip.Addr]bool{}}
 	s.update(families)
+	for _, f := range families {
+		for _, p := range udpPorts {
+			if e := command("ip", f, "rule", "add", "pref", strconv.Itoa(prefFrom), "iif", "lo", "ipproto", "udp", "sport", p.String(), "lookup", "main"); e != nil {
+				log.Printf("warning: DirectUDPPorts %s: %v", p, e)
+			}
+		}
+		u, e := markForwarded(f, name, addrs)
+		undos = append(undos, u)
+		if e != nil {
+			log.Printf("warning: connections from outside to containers and other forwarded ports will fail: %v", e)
+		}
+	}
 	// Last, when all exceptions are in place.
 	for _, f := range families {
 		if e := command("ip", f, "rule", "add", "pref", strconv.Itoa(prefTunnel), "lookup", table); e != nil {
@@ -136,7 +168,7 @@ func routeAround(name string, addrs, around []netip.Prefix) (stop func(), err er
 			log.Printf("warning: %v", e)
 		}
 	}
-	finished := make(chan struct{})
+	done, finished := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(finished)
 		t := time.NewTicker(10 * time.Second)
@@ -150,13 +182,82 @@ func routeAround(name string, addrs, around []netip.Prefix) (stop func(), err er
 			}
 		}
 	}()
+	clean := stop
 	return func() {
 		close(done)
 		<-finished
-		for _, f := range families {
-			clearRules(f)
-		}
+		clean()
 	}, nil
+}
+
+// markForwarded marks both directions of connections that came in from outside and
+// are forwarded with a changed destination, such as to a container's published
+// port. The replies have the container's address, so no routing rule can tell them
+// from connections that the container opens itself.
+func markForwarded(family, name string, addrs []netip.Prefix) (stop func(), err error) {
+	mark := strconv.Itoa(routeMark)
+	if family == "-4" {
+		// The kernel's strict reverse path filter drops a packet if a reply to it would
+		// leave another way. It asks without the mark by default. Not undone at the
+		// end: other programs may have come to rely on it.
+		if err := os.WriteFile(procNet+"ipv4/conf/all/src_valid_mark", []byte("1"), 0); err != nil {
+			log.Printf("warning: %v", err)
+		}
+	}
+	// The destination has not been changed yet when a connection's first packet gets
+	// here, so take all that are for this machine; the others do not mind.
+	in := []string{"mangle", "PREROUTING", "!", "-i", name, "-m", "conntrack", "--ctdir", "ORIGINAL", "-m", "addrtype", "--dst-type", "LOCAL"}
+	reply := []string{"mangle", "PREROUTING", "!", "-i", name, "-m", "conntrack", "--ctstate", "DNAT", "--ctdir", "REPLY"}
+	nft := fmt.Sprintf("iifname != %q ct status dnat ct direction reply ", name)
+	for _, a := range addrs {
+		if a.Addr().Is4() != (family == "-4") {
+			continue
+		}
+		// Connections that came through the tunnel go back there.
+		reply = append(reply, "-m", "conntrack", "!", "--ctorigdst", a.Addr().String())
+		nft += fmt.Sprintf("ct original %s daddr != %s ", nftFamily(family), a.Addr())
+	}
+	set := "meta mark set " + mark
+	return filterRules(family, "wsguard_reply",
+		[][]string{append(in, "-j", "MARK", "--set-mark", mark), append(reply, "-j", "MARK", "--set-mark", mark)},
+		fmt.Sprintf("type filter hook prerouting priority -150;\n  iifname != %q ct direction original fib daddr type local %s\n  %s%s", name, set, nft, set))
+}
+
+func nftFamily(family string) string {
+	if family == "-4" {
+		return "ip"
+	}
+	return "ip6"
+}
+
+// filterRules inserts rules, given as table, chain and the rest, with iptables or
+// ip6tables. Without that command it makes an nftables table with one chain.
+func filterRules(family, table string, rules [][]string, chain string) (stop func(), err error) {
+	tool := map[string]string{"-4": "iptables", "-6": "ip6tables"}[family]
+	if _, err := exec.LookPath(tool); err != nil {
+		stop = func() { command("nft", "delete", "table", nftFamily(family), table) }
+		stop() // left over from a crash
+		if err := commandInput(fmt.Sprintf("table %s %s {\n chain c {\n  %s\n }\n}\n", nftFamily(family), table, chain), "nft", "-f", "-"); err != nil {
+			return stop, fmt.Errorf("this needs %s or nft: %w", tool, err)
+		}
+		return stop, nil
+	}
+	run := func(verb string, r []string) error {
+		return command(tool, append([]string{"-w", "-t", r[0], verb}, r[1:]...)...)
+	}
+	stop = func() {
+		for _, r := range rules {
+			for run("-D", r) == nil {
+			}
+		}
+	}
+	stop() // left over from a crash
+	for _, r := range rules {
+		if err := run("-I", r); err != nil {
+			return stop, err
+		}
+	}
+	return stop, nil
 }
 
 func clearRules(family string) {
@@ -212,63 +313,84 @@ func (s *sources) update(families []string) {
 	s.have = want
 }
 
-// enableNAT lets clients reach the internet with this machine's address.
-func enableNAT(name string, addrs []netip.Prefix) (stop func(), err error) {
-	stop = func() {}
-	var subnets []string
-	for _, a := range addrs {
-		if a.Addr().Is4() {
-			subnets = append(subnets, a.Masked().String())
-		} else {
-			log.Printf("warning: NAT covers IPv4 only, not %s", a)
-		}
-	}
-	if len(subnets) == 0 {
-		return stop, nil
-	}
-	const forward = "/proc/sys/net/ipv4/ip_forward"
-	if b, err := os.ReadFile(forward); err != nil || strings.TrimSpace(string(b)) != "1" {
-		// Not undone at the end: other programs may have come to rely on it.
-		if err := os.WriteFile(forward, []byte("1"), 0); err != nil {
-			return stop, fmt.Errorf("enable IP forwarding: %w", err)
-		}
-	}
+var procNet = "/proc/sys/net/" // changed by tests
 
-	if _, err := exec.LookPath("iptables"); err != nil {
-		table := "wsguard_nat"
-		stop = func() { command("nft", "delete", "table", "ip", table) }
-		stop() // left over from a crash
-		err := commandInput(fmt.Sprintf("table ip %s {\n chain post {\n  type nat hook postrouting priority 100;\n  ip saddr { %s } oifname != \"%s\" masquerade\n }\n}\n",
-			table, strings.Join(subnets, ", "), name), "nft", "-f", "-")
-		if err != nil {
-			return stop, fmt.Errorf("NAT needs iptables or nft: %w", err)
-		}
-		return stop, nil
-	}
-	// Inserted at the top, because many systems reject all forwarding at the end.
-	rules := [][]string{
-		{"filter", "FORWARD", "-i", name, "-j", "ACCEPT"},
-		{"filter", "FORWARD", "-o", name, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"},
-	}
-	for _, s := range subnets {
-		rules = append(rules, []string{"nat", "POSTROUTING", "-s", s, "!", "-o", name, "-j", "MASQUERADE"})
-	}
-	iptables := func(verb string, r []string) error {
-		return command("iptables", append([]string{"-w", "-t", r[0], verb}, r[1:]...)...)
-	}
+// enableNAT lets clients reach the internet with this machine's addresses.
+func enableNAT(name string, addrs []netip.Prefix) (stop func(), err error) {
+	var undos []func()
 	stop = func() {
-		for _, r := range rules {
-			for iptables("-D", r) == nil {
+		for _, u := range undos {
+			u()
+		}
+	}
+	for _, f := range []string{"-4", "-6"} {
+		var subnets []string
+		for _, a := range addrs {
+			if a.Addr().Is4() == (f == "-4") {
+				subnets = append(subnets, a.Masked().String())
+			}
+		}
+		if len(subnets) == 0 {
+			continue
+		}
+		e := enableForwarding(f)
+		if e == nil {
+			// Inserted at the top, because many systems reject all forwarding at the end.
+			rules := [][]string{
+				{"filter", "FORWARD", "-i", name, "-j", "ACCEPT"},
+				{"filter", "FORWARD", "-o", name, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"},
+			}
+			for _, s := range subnets {
+				rules = append(rules, []string{"nat", "POSTROUTING", "-s", s, "!", "-o", name, "-j", "MASQUERADE"})
+			}
+			var u func()
+			u, e = filterRules(f, "wsguard_nat", rules, fmt.Sprintf("type nat hook postrouting priority 100; %s saddr { %s } oifname != %q masquerade",
+				nftFamily(f), strings.Join(subnets, ", "), name))
+			undos = append(undos, u)
+		}
+		if e == nil {
+			continue
+		}
+		if f == "-4" {
+			return stop, fmt.Errorf("NAT: %w", e)
+		}
+		log.Printf("warning: no NAT for IPv6: %v", e)
+	}
+	return stop, nil
+}
+
+// enableForwarding is not undone at the end: other programs may have come to rely
+// on it.
+func enableForwarding(family string) error {
+	read := func(name string) string { b, _ := os.ReadFile(name); return strings.TrimSpace(string(b)) }
+	forward := procNet + "ipv4/ip_forward"
+	if family == "-6" {
+		forward = procNet + "ipv6/conf/all/forwarding"
+	}
+	if read(forward) == "1" {
+		return nil
+	}
+	if family == "-6" {
+		// Forwarding makes an interface with accept_ra=1 ignore router advertisements
+		// and forget its default route; 2 means to accept them nevertheless.
+		files, _ := filepath.Glob(procNet + "ipv6/conf/*/accept_ra")
+		for _, f := range files {
+			switch filepath.Base(filepath.Dir(f)) {
+			case "all", "default", "lo":
+				continue
+			}
+			if read(f) != "1" || read(filepath.Join(filepath.Dir(f), "forwarding")) == "1" {
+				continue
+			}
+			if err := os.WriteFile(f, []byte("2"), 0); err != nil {
+				return fmt.Errorf("keep the IPv6 default route: %w", err)
 			}
 		}
 	}
-	stop() // left over from a crash
-	for _, r := range rules {
-		if err := iptables("-I", r); err != nil {
-			return stop, err
-		}
+	if err := os.WriteFile(forward, []byte("1"), 0); err != nil {
+		return fmt.Errorf("enable IP forwarding: %w", err)
 	}
-	return stop, nil
+	return nil
 }
 
 // setDNS makes the system use the given name servers, if it has a tool for that.

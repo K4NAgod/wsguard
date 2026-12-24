@@ -137,6 +137,44 @@ func TestEditOldServer(t *testing.T) {
 	}
 }
 
+// IPv6 for a tunnel that was made without, then other addresses, then none again.
+func TestEditIPv6(t *testing.T) {
+	dir := t.TempDir()
+	if out, err := answer(dir, "1", "5", "vpn.example.com", "", "", "10.9.0.0/24", "2", "2", "-", "-"); err != nil {
+		t.Fatal(err, out)
+	}
+	conf := filepath.Join(dir, "server.conf")
+	before, client := read(t, dir, "server.conf"), read(t, dir, "client2.conf")
+	check := func(net string) {
+		t.Helper()
+		s, c := read(t, dir, "server.conf"), read(t, dir, "client2.conf")
+		if !strings.Contains(s, "\nAddress = 10.9.0.1/24, "+net+"1/64\n") || !strings.Contains(s, "\nAllowedIPs = 10.9.0.3/32, "+net+"3/128\n") ||
+			!strings.Contains(c, "\nAddress = 10.9.0.3/24, "+net+"3/64\n") || !strings.Contains(c, "\nAllowedIPs = "+everything+"\n") {
+			t.Error(s, c)
+		}
+	}
+	must(t, conf, "2", "10", "10.0.0.0/8", "fd00::/112", "fd00:9::5/64", "5")
+	check("fd00:9::")
+	must(t, conf, "3", "1", "phone", "", "1", "-", "5")
+	if s := read(t, dir, "phone.conf"); !strings.Contains(s, "\nAddress = 10.9.0.4/24, fd00:9::4/64\n") {
+		t.Error(s)
+	}
+	if s := read(t, dir, "server.conf"); !strings.HasSuffix(s, "\nAllowedIPs = 10.9.0.4/32, fd00:9::4/128\n") {
+		t.Error(s)
+	}
+	must(t, conf, "4", "3", "y", "5")
+	must(t, conf, "2", "10", "2001:db8:1:2::/64", "5")
+	check("2001:db8:1:2::")
+	must(t, conf, "2", "10", "-", "5")
+	if s, c := read(t, dir, "server.conf"), read(t, dir, "client2.conf"); strings.TrimSpace(s) != strings.TrimSpace(before) || c != client {
+		t.Error(s, c)
+	}
+	must(t, conf, "2", "10", "random", "5")
+	if c, err := parse(newConfFile(read(t, dir, "server.conf"))); err != nil || len(c.Addresses) != 2 || !c.Addresses[1].Addr().IsPrivate() {
+		t.Error(c, err)
+	}
+}
+
 func TestEditClient(t *testing.T) {
 	dir := t.TempDir()
 	_, pub := newKeyPair()
@@ -144,17 +182,17 @@ func TestEditClient(t *testing.T) {
 		t.Fatal(err, out)
 	}
 	conf := filepath.Join(dir, "client.conf")
-	must(t, conf, "2", "8", "10.9.0.0/24", "2", "6", "http://x", "h3://vpn.example.com/p", "2", "3", "tok", "2", "9", "-", "3")
+	must(t, conf, "2", "9", "10.9.0.0/24", "2", "7", "http://x", "h3://vpn.example.com/p", "2", "3", "tok", "2", "10", "-", "2", "6", "0", "53, 5000-5010", "3")
 	c, err := parse(newConfFile(read(t, dir, "client.conf")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p := c.Peers[0]; c.Token != "tok" || p.Endpoint != "h3://vpn.example.com/p" || p.AllowedIPs[0].String() != "10.9.0.0/24" || p.Keepalive != 0 {
+	if p := c.Peers[0]; c.Token != "tok" || p.Endpoint != "h3://vpn.example.com/p" || p.AllowedIPs[0].String() != "10.9.0.0/24" || p.Keepalive != 0 || len(c.DirectUDPPorts) != 2 {
 		t.Errorf("%+v", c)
 	}
 	// An early end of the input changes nothing.
 	before := read(t, dir, "client.conf")
-	if _, err := editFile(conf, "2", "6"); err == nil || read(t, dir, "client.conf") != before {
+	if _, err := editFile(conf, "2", "7"); err == nil || read(t, dir, "client.conf") != before {
 		t.Error("changed after an early end")
 	}
 }

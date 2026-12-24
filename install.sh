@@ -61,7 +61,9 @@ ask() {
 		return
 	fi
 	printf '%s [%s]: ' "$1" "$2" >/dev/tty
-	IFS= read -r reply </dev/tty || reply=''
+	# 不用 read：BusyBox 的 read 先用 poll 等待输入，而 "curl | sudo sh" 时 sudo 要等到
+	# 程序真正读终端才开始转发按键，两边会一直互相等待。
+	reply=$(dd bs=4096 count=1 </dev/tty 2>/dev/null) || reply=''
 	printf '%s\n' "${reply:-$2}"
 }
 

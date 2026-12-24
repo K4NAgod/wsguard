@@ -66,7 +66,7 @@ func TestBehindReverseProxy(t *testing.T) {
 			cliLog.wait("connected via http/1.1", 5*time.Second)
 			srvLog.wait("127.0.0.1:0: connected", time.Second) // from X-Forwarded-For
 
-			l, err := p.Server.ListenTCPAddrPort(netip.AddrPortFrom(wgtest.ServerIP, 7))
+			l, err := p.Server.ListenTCP(netip.AddrPortFrom(wgtest.ServerIP, 7))
 			if err != nil {
 				t.Fatal(err)
 			}

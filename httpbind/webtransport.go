@@ -172,7 +172,10 @@ func acceptH3(w http.ResponseWriter, r *http.Request) (link, error) {
 	}
 	w.Header().Set("Sec-Webtransport-Http3-Draft", "draft02")
 	w.WriteHeader(http.StatusOK)
-	str := streamer.HTTPStream() // flushes the header
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return nil, err
+	}
+	str := streamer.HTTPStream()
 	return newWTLink(str, func() {
 		str.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
 		str.Close()

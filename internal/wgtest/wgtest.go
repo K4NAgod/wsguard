@@ -11,7 +11,6 @@ import (
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 // Addresses inside the tunnel.
@@ -22,7 +21,7 @@ var (
 
 // Pair is a connected server and client.
 type Pair struct {
-	Server, Client       *netstack.Net
+	Server, Client       *Net
 	ServerDev, ClientDev *device.Device
 }
 
@@ -58,8 +57,8 @@ func (p *Pair) Close() {
 	p.ServerDev.Close()
 }
 
-func up(ip netip.Addr, b conn.Bind, mtu int, name, cfg string) (*netstack.Net, *device.Device, error) {
-	tun, tnet, err := netstack.CreateNetTUN([]netip.Addr{ip}, nil, mtu)
+func up(ip netip.Addr, b conn.Bind, mtu int, name, cfg string) (*Net, *device.Device, error) {
+	tun, tnet, err := NewTUN(ip, mtu)
 	if err != nil {
 		return nil, nil, err
 	}

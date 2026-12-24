@@ -152,7 +152,7 @@ func setup(t *testing.T, scheme string, udpBlocked bool) *env {
 	}
 	t.Cleanup(e.Pair.Close)
 
-	l, err := e.Server.ListenTCPAddrPort(netip.AddrPortFrom(wgtest.ServerIP, 7))
+	l, err := e.Server.ListenTCP(netip.AddrPortFrom(wgtest.ServerIP, 7))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func (e *env) dial(t *testing.T) net.Conn {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	c, err := e.Client.DialContextTCPAddrPort(ctx, netip.AddrPortFrom(wgtest.ServerIP, 7))
+	c, err := e.Client.DialTCP(ctx, netip.AddrPortFrom(wgtest.ServerIP, 7))
 	if err != nil {
 		e.log.mu.Lock()
 		defer e.log.mu.Unlock()

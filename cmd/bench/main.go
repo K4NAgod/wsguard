@@ -231,11 +231,14 @@ func emulate(transport string, loss float64, seed uint64) (result, error) {
 }
 
 func tunnelBulk(p *wgtest.Pair) (float64, error) {
-	l, err := p.Server.ListenTCPAddrPort(netip.AddrPortFrom(wgtest.ServerIP, 5001))
+	l, err := p.Server.ListenTCP(netip.AddrPortFrom(wgtest.ServerIP, 5001))
 	if err != nil {
 		return 0, err
 	}
-	return bulk(p.Client.DialContext, l, *duration)
+	dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return p.Client.DialTCP(ctx, netip.MustParseAddrPort(addr))
+	}
+	return bulk(dial, l, *duration)
 }
 
 // bulk sends one TCP stream to l for d and returns the receiver's rate in
@@ -293,11 +296,11 @@ type probe struct {
 
 func newProbe(p *wgtest.Pair) (*probe, error) {
 	addr := netip.AddrPortFrom(wgtest.ServerIP, 5002)
-	s, err := p.Server.ListenUDPAddrPort(addr)
+	s, err := p.Server.ListenUDP(addr)
 	if err != nil {
 		return nil, err
 	}
-	c, err := p.Client.DialUDPAddrPort(netip.AddrPort{}, addr)
+	c, err := p.Client.DialUDP(addr)
 	if err != nil {
 		return nil, err
 	}

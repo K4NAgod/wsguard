@@ -1,0 +1,117 @@
+package wgtest
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+
+	"golang.zx2c4.com/wireguard/tun"
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+)
+
+// Net is an IPv4 host behind an in-memory TUN device. It stands in for
+// wireguard-go's tun/netstack, which does not build with current gVisor versions.
+type Net struct{ stack *stack.Stack }
+
+// NewTUN returns a TUN device and the host with address ip on its other side.
+func NewTUN(ip netip.Addr, mtu int) (tun.Device, *Net, error) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
+		HandleLocal:        true,
+	})
+	sack := tcpip.TCPSACKEnabled(true)
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack); err != nil {
+		return nil, nil, fmt.Errorf("tcp option: %v", err)
+	}
+	ep := channel.New(1024, uint32(mtu), "")
+	if err := s.CreateNIC(1, ep); err != nil {
+		return nil, nil, fmt.Errorf("create NIC: %v", err)
+	}
+	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(ip, 32)}
+	if err := s.AddProtocolAddress(1, addr, stack.AddressProperties{}); err != nil {
+		return nil, nil, fmt.Errorf("add address: %v", err)
+	}
+	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
+
+	d := &memTUN{ep: ep, stack: s, mtu: mtu, events: make(chan tun.Event, 1)}
+	d.ctx, d.cancel = context.WithCancel(context.Background())
+	d.events <- tun.EventUp
+	return d, &Net{s}, nil
+}
+
+func full(ap netip.AddrPort) *tcpip.FullAddress {
+	return &tcpip.FullAddress{NIC: 1, Addr: ap.Addr(), Port: ap.Port()}
+}
+
+func (n *Net) DialTCP(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
+	return gonet.DialContextTCP(ctx, n.stack, *full(to), ipv4.ProtocolNumber)
+}
+
+func (n *Net) ListenTCP(at netip.AddrPort) (net.Listener, error) {
+	return gonet.ListenTCP(n.stack, *full(at), ipv4.ProtocolNumber)
+}
+
+func (n *Net) DialUDP(to netip.AddrPort) (*gonet.UDPConn, error) {
+	return gonet.DialUDP(n.stack, nil, full(to), ipv4.ProtocolNumber)
+}
+
+func (n *Net) ListenUDP(at netip.AddrPort) (*gonet.UDPConn, error) {
+	return gonet.DialUDP(n.stack, full(at), nil, ipv4.ProtocolNumber)
+}
+
+type memTUN struct {
+	ep     *channel.Endpoint
+	stack  *stack.Stack
+	mtu    int
+	events chan tun.Event
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (d *memTUN) Name() (string, error)    { return "mem", nil }
+func (d *memTUN) File() *os.File           { return nil }
+func (d *memTUN) Events() <-chan tun.Event { return d.events }
+func (d *memTUN) MTU() (int, error)        { return d.mtu, nil }
+func (d *memTUN) BatchSize() int           { return 1 }
+
+func (d *memTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	pkt := d.ep.ReadContext(d.ctx)
+	if pkt == nil {
+		return 0, os.ErrClosed
+	}
+	view := pkt.ToView()
+	pkt.DecRef()
+	defer view.Release()
+	sizes[0] = copy(bufs[0][offset:], view.AsSlice())
+	return 1, nil
+}
+
+func (d *memTUN) Write(bufs [][]byte, offset int) (int, error) {
+	for _, b := range bufs {
+		pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(b[offset:])})
+		d.ep.InjectInbound(ipv4.ProtocolNumber, pkb)
+		pkb.DecRef()
+	}
+	return len(bufs), nil
+}
+
+// Close is called once, by the WireGuard device.
+func (d *memTUN) Close() error {
+	d.cancel()
+	d.stack.RemoveNIC(1)
+	d.stack.Close()
+	d.ep.Close()
+	close(d.events)
+	return nil
+}

@@ -74,7 +74,7 @@ func newHost(ip netip.Addr, rack bool) (*Host, error) {
 	if err := s.CreateNIC(1, h.ep); err != nil {
 		return nil, fmt.Errorf("create NIC: %v", err)
 	}
-	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddrFrom4(ip.As4()).WithPrefix()}
+	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(ip, 32)}
 	if err := s.AddProtocolAddress(1, addr, stack.AddressProperties{}); err != nil {
 		return nil, fmt.Errorf("add address: %v", err)
 	}
@@ -83,7 +83,7 @@ func newHost(ip netip.Addr, rack bool) (*Host, error) {
 }
 
 func full(ap netip.AddrPort) tcpip.FullAddress {
-	return tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ap.Addr().As4()), Port: ap.Port()}
+	return tcpip.FullAddress{NIC: 1, Addr: ap.Addr(), Port: ap.Port()}
 }
 
 // DialContext dials TCP; its signature suits http.Transport.

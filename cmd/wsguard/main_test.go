@@ -19,8 +19,8 @@ import (
 
 	"github.com/K4NAgod/wsguard/internal/config"
 	"github.com/K4NAgod/wsguard/internal/selfcert"
+	"github.com/K4NAgod/wsguard/internal/wgtest"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 func newKey(t *testing.T) (priv, pub string) {
@@ -103,7 +103,7 @@ Endpoint = %s://%s/secret
 PersistentKeepalive = 25
 `, keyB, selfcert.Pin(block.Bytes), pubA, scheme, addr))
 
-	sl, err := server.ListenTCPAddrPort(netip.MustParseAddrPort("10.9.0.1:7"))
+	sl, err := server.ListenTCP(netip.MustParseAddrPort("10.9.0.1:7"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ PersistentKeepalive = 25
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	c, err := client.DialContextTCPAddrPort(ctx, netip.MustParseAddrPort("10.9.0.1:7"))
+	c, err := client.DialTCP(ctx, netip.MustParseAddrPort("10.9.0.1:7"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,13 +136,13 @@ PersistentKeepalive = 25
 	return tcpOpen, udpOpen
 }
 
-func start(t *testing.T, text string) *netstack.Net {
+func start(t *testing.T, text string) *wgtest.Net {
 	t.Helper()
 	cfg, err := config.Parse(strings.NewReader(text))
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, tnet, err := netstack.CreateNetTUN([]netip.Addr{cfg.Addresses[0].Addr()}, nil, 1280)
+	dev, tnet, err := wgtest.NewTUN(cfg.Addresses[0].Addr(), 1280)
 	if err != nil {
 		t.Fatal(err)
 	}

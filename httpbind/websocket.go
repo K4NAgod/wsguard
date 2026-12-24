@@ -14,8 +14,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
-	_ "unsafe" // for go:linkname
 
+	"github.com/K4NAgod/wsguard/httpbind/internal/xconnect"
 	"github.com/coder/websocket"
 	"golang.org/x/net/http2"
 )
@@ -23,14 +23,7 @@ import (
 // pingInterval is below the 60s and 100s idle limits common in proxies.
 const pingInterval = 25 * time.Second
 
-// x/net/http2 servers support extended CONNECT but only when the process starts
-// with GODEBUG=http2xconnect=1, because most WebSocket packages cannot handle it.
-// This one can. TestTunnel fails if a new x/net version changes this.
-//
-//go:linkname disableExtendedConnectProtocol golang.org/x/net/http2.disableExtendedConnectProtocol
-var disableExtendedConnectProtocol bool
-
-func init() { disableExtendedConnectProtocol = false }
+func init() { xconnect.Restore() }
 
 // wsLink carries one datagram per binary WebSocket message.
 type wsLink struct {
@@ -233,59 +226,23 @@ func (h h2Upgrader) RoundTrip(r *http.Request) (_ *http.Response, err error) {
 	if nc.ConnectionState().NegotiatedProtocol != http2.NextProtoTLS {
 		return nil, fmt.Errorf("%w: server does not offer HTTP/2", errNoH2WebSocket)
 	}
-	cc, err := new(http2.Transport).NewClientConn(nc)
+	str, header, err := openH2Stream(r.Context(), h2Conn{nc, raw}, r.URL.Host, r.URL.RequestURI(), r.Header)
 	if err != nil {
 		return nil, err
 	}
-
-	// The stream outlives the dial, so r's context only covers the handshake.
-	ctx, cancel := context.WithCancel(context.Background())
-	stop := context.AfterFunc(r.Context(), cancel)
-	pr, pw := io.Pipe()
-	header := r.Header.Clone()
-	for _, k := range []string{"Connection", "Upgrade", "Sec-Websocket-Key"} {
-		header.Del(k)
-	}
-	header[":protocol"] = []string{"websocket"}
-	resp, err := cc.RoundTrip((&http.Request{
-		Method: http.MethodConnect, URL: r.URL, Host: r.Host, Header: header, Body: pr, ContentLength: -1,
-	}).WithContext(ctx))
-	if err != nil {
-		cancel()
-		if r.Context().Err() == nil && cc.CanTakeNewRequest() {
-			err = fmt.Errorf("%w: %w", errNoH2WebSocket, err) // only this stream failed
-		}
-		return nil, err
-	}
-	if !stop() {
-		resp.Body.Close()
-		return nil, r.Context().Err()
-	}
-	if resp.StatusCode != http.StatusOK {
-		cancel()
-		resp.Body.Close()
-		return nil, fmt.Errorf("%w: %s", errNoH2WebSocket, resp.Status)
-	}
-
-	resp.StatusCode = http.StatusSwitchingProtocols
-	resp.Header.Set("Connection", "Upgrade")
-	resp.Header.Set("Upgrade", "websocket")
-	resp.Header.Set("Sec-WebSocket-Accept", acceptKey(r.Header.Get("Sec-WebSocket-Key")))
-	resp.Body = &h2ClientStream{Reader: resp.Body, Writer: pw, close: func() {
-		cancel()
-		pw.CloseWithError(net.ErrClosed)
-		raw.Close()
-	}}
-	return resp, nil
+	header.Set("Connection", "Upgrade")
+	header.Set("Upgrade", "websocket")
+	header.Set("Sec-WebSocket-Accept", acceptKey(r.Header.Get("Sec-WebSocket-Key")))
+	return &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: header, Body: str, Request: r}, nil
 }
 
-type h2ClientStream struct {
-	io.Reader
-	io.Writer
-	close func()
+// h2Conn closes the TCP connection at once; tls.Conn.Close may wait to send an alert.
+type h2Conn struct {
+	net.Conn
+	raw net.Conn
 }
 
-func (s *h2ClientStream) Close() error { s.close(); return nil }
+func (c h2Conn) Close() error { return c.raw.Close() }
 
 func acceptH2(w http.ResponseWriter, r *http.Request) (link, error) {
 	r = r.Clone(r.Context())

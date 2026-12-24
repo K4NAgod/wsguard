@@ -28,11 +28,46 @@
 
 重连和切换模式都不会中断隧道内的连接，也不需要重新握手。
 
+## 安装
+
+Linux：
+
+```
+curl -fsSL https://raw.githubusercontent.com/K4NAgod/wsguard/main/install.sh | sudo sh
+```
+
+Windows（PowerShell，建议以管理员身份运行；要先存成文件，不能直接管道给 `iex`）：
+
+```
+irm https://raw.githubusercontent.com/K4NAgod/wsguard/main/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+脚本会识别系统和处理器，下载源码并编译，安装程序，然后询问几个问题并生成配置。
+
+- 不需要预先安装 Go。已有 1.21 以上版本就直接使用，否则临时下载官方版本并核对校验值。
+- 源码、编译器和缓存都放在一个临时目录里，成功、失败或中断都会删除。编译时需要约 1.5 GB 空闲空间。
+- Windows 上还会下载 wintun.dll，核对校验值后放在程序旁边。
+- 连不上 proxy.golang.org 时改用 goproxy.cn；已设置的 `GOPROXY` 和 `HTTPS_PROXY` 照常生效。
+
+| install.sh | install.ps1 | 作用 |
+|---|---|---|
+| `--dir 目录` | `-Dir 目录` | 安装目录，默认 `/usr/local/bin` 或 `Program Files\wsguard` |
+| `--config-dir 目录` | `-ConfigDir 目录` | 配置目录，默认 `/etc/wsguard` 或 `ProgramData\wsguard` |
+| `--ref 版本` | `-Ref 版本` | 要编译的分支、标签或提交，默认 `main` |
+| `--no-config` | `-NoConfig` | 只安装，不配置 |
+| `-y` | `-Yes` | 不提问，也不配置 |
+
+以上是 root 或管理员的默认目录；普通用户会装到自己的目录。通过管道运行时，选项写在 `sudo sh -s --` 后面。
+
+卸载时删除程序目录中的 `wsguard`（Windows 还有 `wintun.dll`）和配置目录即可。脚本不会注册开机启动。
+
 ## 使用
 
 ```
-go build ./cmd/wsguard
-wsguard gencert vpn.example.com     # 没有正式证书时
+go build ./cmd/wsguard              # 或使用上面的安装脚本
+wsguard init -dir conf              # 交互式生成服务端和客户端的配置
+wsguard gencert vpn.example.com     # 自己写配置，又没有正式证书时
 wsguard up server.conf
 wsguard up client.conf
 ```

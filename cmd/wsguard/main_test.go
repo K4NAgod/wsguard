@@ -2,9 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/ecdh"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -22,15 +19,6 @@ import (
 	"github.com/K4NAgod/wsguard/internal/wgtest"
 	"golang.zx2c4.com/wireguard/device"
 )
-
-func newKey(t *testing.T) (priv, pub string) {
-	t.Helper()
-	k, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return base64.StdEncoding.EncodeToString(k.Bytes()), base64.StdEncoding.EncodeToString(k.PublicKey().Bytes())
-}
 
 // TestRun drives both roles from configuration files, with everything real but
 // the network interface, for every way a server can be opened.
@@ -69,8 +57,8 @@ func testRun(t *testing.T, protocols, scheme string) (tcpOpen, udpOpen bool) {
 		}
 	}
 	block, _ := pem.Decode(certPEM)
-	keyA, pubA := newKey(t)
-	keyB, pubB := newKey(t)
+	keyA, pubA := newKeyPair()
+	keyB, pubB := newKeyPair()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

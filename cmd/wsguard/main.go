@@ -30,6 +30,7 @@ import (
 )
 
 const usage = `usage:
+  wsguard init [-dir <directory>]    ask questions and write the configuration files
   wsguard up [-v] <config file>      run a tunnel until interrupted (needs administrator or root)
   wsguard gencert <host or IP>...    write a self-signed cert.pem and key.pem, and print the pin
 `
@@ -42,6 +43,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "init":
+		err = cmdInit(os.Args[2:])
 	case "up":
 		err = cmdUp(os.Args[2:])
 	case "gencert":

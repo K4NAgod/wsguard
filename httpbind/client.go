@@ -45,6 +45,7 @@ func (e *endpoint) runClient(b *Bind, g *generation) {
 		h3Down  bool        // the last h3 attempt failed; do not wait for the next
 		backoff time.Duration
 		retryAt time.Time
+		aqm     codel
 	)
 	for {
 		var d datagram
@@ -62,14 +63,14 @@ func (e *endpoint) runClient(b *Bind, g *generation) {
 		if cur == nil || cur.ctx.Err() != nil {
 			cur, upgrade = nil, nil
 			if time.Now().Before(retryAt) {
-				bufPool.Put(d.buf)
+				d.free()
 				continue
 			}
 			l, pending, err := b.connect(g.ctx, e, h3Down)
 			if err != nil {
 				backoff = min(max(backoff*2, minBackoff), maxBackoff)
 				retryAt = time.Now().Add(backoff)
-				bufPool.Put(d.buf)
+				d.free()
 				if g.ctx.Err() == nil {
 					b.opts.Logf("%s: %v; retrying in %v", e.name, err, backoff)
 				}
@@ -85,7 +86,7 @@ func (e *endpoint) runClient(b *Bind, g *generation) {
 				}
 			}
 		}
-		if err := e.sendQueued(cur.ctx, cur, d); err != nil {
+		if err := e.sendQueued(cur.ctx, cur, d, &aqm); err != nil {
 			cur.cancel()
 		}
 	}

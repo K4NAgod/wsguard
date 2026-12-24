@@ -14,9 +14,9 @@
 //
 // Three properties shape the code:
 //
-//   - Send never blocks on the network. Each endpoint has a short bounded queue
-//     and drops when it is full, so that TCP inside the tunnel gets a loss
-//     signal instead of ever-growing delay.
+//   - Send never blocks on the network. Each endpoint has a bounded queue that
+//     absorbs bursts but drops packets while it stays long, so that TCP inside
+//     the tunnel gets a loss signal instead of ever-growing delay.
 //   - A broken connection is not a broken tunnel. The WireGuard session outlives
 //     the HTTP connection; the client redials when it next has something to send,
 //     and the server learns the new path through normal WireGuard roaming.
@@ -39,13 +39,14 @@ import (
 )
 
 const (
-	maxDatagram  = 65535
-	batchSize    = 128
-	sendBatch    = 32 // most queued datagrams handed to a link at once
-	writeTimeout = 10 * time.Second
-	dialTimeout  = 10 * time.Second
-	minBackoff   = 250 * time.Millisecond
-	maxBackoff   = 15 * time.Second
+	maxDatagram   = 65535
+	smallDatagram = 2048 // holds a WireGuard packet at any usual MTU
+	batchSize     = 128
+	sendBatch     = 32 // most queued datagrams handed to a link at once
+	writeTimeout  = 10 * time.Second
+	dialTimeout   = 10 * time.Second
+	minBackoff    = 250 * time.Millisecond
+	maxBackoff    = 15 * time.Second
 
 	// retireDelay is how long a replaced connection keeps receiving. The server
 	// moves to the new one when the client next sends, which WireGuard's passive
@@ -55,7 +56,7 @@ const (
 	// MTU is the largest tunnel MTU that always fits an h3 datagram.
 	MTU = 1280
 
-	defaultQueueLen      = 256
+	defaultQueueLen      = 4096
 	defaultFallbackDelay = time.Second
 	defaultProbeInterval = 2 * time.Minute
 )
@@ -66,7 +67,8 @@ type Options struct {
 	Token string
 	// TLSConfig is used by clients.
 	TLSConfig *tls.Config
-	// QueueLen is the per-endpoint send queue length in packets.
+	// QueueLen is the most packets that a per-endpoint send queue holds. How long
+	// they wait is limited separately, see codel.
 	QueueLen int
 	// FallbackDelay is how long an https:// endpoint waits for h3 before also
 	// trying h2.
@@ -103,9 +105,29 @@ type datagram struct {
 	buf *[]byte
 	n   int
 	ep  *endpoint // set on received datagrams
+	at  time.Time // set on queued datagrams: when they were queued
 }
 
 func (d datagram) bytes() []byte { return (*d.buf)[:d.n] }
+
+func (d datagram) free() {
+	if len(*d.buf) == maxDatagram {
+		bufPool.Put(d.buf)
+	} else {
+		smallBufPool.Put(d.buf)
+	}
+}
+
+// copyDatagram copies p into a buffer not much larger than needed, since a long
+// queue may hold it.
+func copyDatagram(p []byte) datagram {
+	pool := &bufPool
+	if len(p) <= smallDatagram {
+		pool = &smallBufPool
+	}
+	buf := pool.Get().(*[]byte)
+	return datagram{buf: buf, n: copy(*buf, p)}
+}
 
 // link is one established connection carrying datagrams.
 type link interface {
@@ -122,7 +144,8 @@ var (
 	_ http.Handler  = (*Bind)(nil)
 	_ conn.Endpoint = (*endpoint)(nil)
 
-	bufPool = sync.Pool{New: func() any { b := make([]byte, maxDatagram); return &b }}
+	bufPool      = sync.Pool{New: func() any { b := make([]byte, maxDatagram); return &b }}
+	smallBufPool = sync.Pool{New: func() any { b := make([]byte, smallDatagram); return &b }}
 )
 
 // New returns a closed Bind; wireguard-go opens it when the device comes up.
@@ -217,12 +240,14 @@ func (b *Bind) Send(bufs [][]byte, cep conn.Endpoint) error {
 	} else if ep.ctx.Err() != nil {
 		return net.ErrClosed // the client went away; it has to reconnect to us
 	}
+	now := time.Now()
 	for _, p := range bufs {
-		buf := bufPool.Get().(*[]byte)
+		d := copyDatagram(p)
+		d.at = now
 		select {
-		case ep.sendq <- datagram{buf: buf, n: copy(*buf, p)}:
+		case ep.sendq <- d:
 		default:
-			bufPool.Put(buf)
+			d.free()
 		}
 	}
 	return nil
@@ -269,7 +294,7 @@ func (b *Bind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	l, err := accept(w, r)
 	if err != nil {
-		b.opts.Logf("%s: %v", r.RemoteAddr, err)
+		b.opts.Logf("%s: %v", logAddr(r), err)
 		return
 	}
 	ctx, cancel := context.WithCancel(g.ctx)
@@ -282,22 +307,32 @@ func (b *Bind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sendq: make(chan datagram, b.opts.QueueLen),
 		ctx:   ctx,
 	}
-	b.opts.Logf("%s: connected via %s", r.RemoteAddr, l.mode())
+	b.opts.Logf("%s: connected via %s", logAddr(r), l.mode())
 	go func() {
 		defer cancel()
+		var aqm codel
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case d := <-ep.sendq:
-				if ep.sendQueued(ctx, l, d) != nil {
+				if ep.sendQueued(ctx, l, d, &aqm) != nil {
 					return
 				}
 			}
 		}
 	}()
 	readLoop(ctx, l, g, ep)
-	b.opts.Logf("%s: disconnected", r.RemoteAddr)
+	b.opts.Logf("%s: disconnected", logAddr(r))
+}
+
+// logAddr is the client's address for log messages. Behind a proxy the port is
+// unknown and set to 0, which is left out.
+func logAddr(r *http.Request) string {
+	if a, err := netip.ParseAddrPort(r.RemoteAddr); err == nil && a.Port() == 0 {
+		return a.Addr().String()
+	}
+	return r.RemoteAddr
 }
 
 func (b *Bind) authorized(r *http.Request) bool {
@@ -313,22 +348,31 @@ func (b *Bind) requestHeader() http.Header {
 	return h
 }
 
-// sendQueued sends first and whatever else is already queued. It does not wait for
-// more, so batching costs no latency.
-func (e *endpoint) sendQueued(ctx context.Context, l link, first datagram) error {
-	batch := append(make([]datagram, 0, sendBatch), first)
+// sendQueued sends first and whatever else is already queued, except what aqm
+// drops. It does not wait for more, so batching costs no latency.
+func (e *endpoint) sendQueued(ctx context.Context, l link, first datagram, aqm *codel) error {
+	batch := make([]datagram, 0, sendBatch)
+	now := time.Now()
+	add := func(d datagram) {
+		if aqm.drop(now, now.Sub(d.at), len(e.sendq)) {
+			d.free()
+		} else {
+			batch = append(batch, d)
+		}
+	}
+	add(first)
 fill:
 	for len(batch) < sendBatch {
 		select {
 		case d := <-e.sendq:
-			batch = append(batch, d)
+			add(d)
 		default:
 			break fill
 		}
 	}
 	err := l.send(ctx, batch)
 	for _, d := range batch {
-		bufPool.Put(d.buf)
+		d.free()
 	}
 	return err
 }

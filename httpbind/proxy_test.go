@@ -64,7 +64,7 @@ func TestBehindReverseProxy(t *testing.T) {
 			}
 			defer p.Close()
 			cliLog.wait("connected via http/1.1", 5*time.Second)
-			srvLog.wait("127.0.0.1:0: connected", time.Second) // from X-Forwarded-For
+			srvLog.wait("127.0.0.1: connected", time.Second) // from X-Forwarded-For
 
 			l, err := p.Server.ListenTCP(netip.AddrPortFrom(wgtest.ServerIP, 7))
 			if err != nil {
@@ -105,9 +105,9 @@ func TestServeProxiedStopsUpgradedConnections(t *testing.T) {
 	defer c.Close()
 	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
 		"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nX-Forwarded-For: 198.51.100.7, 203.0.113.9\r\n\r\n")
-	log.wait("203.0.113.9:0: connected", 2*time.Second)
+	log.wait("203.0.113.9: connected", 2*time.Second)
 	cancel()
-	log.wait("203.0.113.9:0: disconnected", 2*time.Second)
+	log.wait("203.0.113.9: disconnected", 2*time.Second)
 	if err := <-done; err != nil {
 		t.Error(err)
 	}

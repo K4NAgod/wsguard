@@ -185,7 +185,7 @@ func (e *editor) change() {
 			keys = append(keys, ipv6Item)
 		}
 	} else {
-		keys = append(keys, "CertSHA256", "DNS", "DirectUDPPorts")
+		keys = append(keys, "CertSHA256", "DNS", "Connections", "DirectUDPPorts")
 	}
 	split := len(keys) // the rest belong to the peer
 	peers := e.c.peers()

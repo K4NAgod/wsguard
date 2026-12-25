@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -27,9 +28,9 @@ type session struct {
 	cancel context.CancelFunc
 }
 
-func (e *endpoint) start(g *generation, l link) *session {
+func (e *endpoint) start(ctx context.Context, g *generation, l link) *session {
 	s := &session{link: l}
-	s.ctx, s.cancel = context.WithCancel(g.ctx)
+	s.ctx, s.cancel = context.WithCancel(ctx)
 	go func() {
 		defer s.cancel()
 		readLoop(s.ctx, l, g, e)
@@ -46,7 +47,11 @@ func (e *endpoint) runClient(b *Bind, g *generation) {
 	for g.ctx.Err() == nil {
 		l, pending, err := b.connect(g.ctx, e, h3Down)
 		if err == nil {
-			b.opts.Logf("%s: connected via %s", e.name, l.mode())
+			via := l.mode().String()
+			if n := b.lanes(l); n > 1 {
+				via += fmt.Sprintf(", %d connections", n)
+			}
+			b.opts.Logf("%s: connected via %s", e.name, via)
 			start := time.Now()
 			h3Down = e.runSession(b, g, l, pending)
 			if time.Since(start) >= maxBackoff {
@@ -65,8 +70,11 @@ func (e *endpoint) runClient(b *Bind, g *generation) {
 // runSession uses l, and in auto mode any h3 link that can replace it, until the
 // connection is lost. It reports whether h3 was unavailable at the end.
 func (e *endpoint) runSession(b *Bind, g *generation, l link, pending *attempt) (h3Down bool) {
-	cur := e.start(g, l)
-	defer func() { cur.cancel() }()
+	ctx, cancel := context.WithCancel(g.ctx)
+	var lanes sync.WaitGroup
+	defer lanes.Wait()
+	defer cancel()
+	cur := e.start(ctx, g, l)
 	var upgrade <-chan link // yields an h3 link while cur is an h2 fallback
 	if e.mode == modeAuto && l.mode() != modeH3 {
 		h3Down = true
@@ -78,25 +86,82 @@ func (e *endpoint) runSession(b *Bind, g *generation, l link, pending *attempt) 
 		e.discardControl()
 		b.opts.Connected(e.name, false)
 	}
+	laneCtx, closeLanes := context.WithCancel(cur.ctx)
+	defer closeLanes()
+	linkCtx := cur.ctx
+	for range b.lanes(l) - 1 {
+		lanes.Go(func() { e.runLane(laneCtx, b, g, linkCtx, l.(*wsLink)) })
+	}
 	for {
-		var err error
-		select {
-		case <-cur.ctx.Done():
-			return h3Down
-		case l := <-upgrade:
-			b.opts.Logf("%s: moved from %s to %s", e.name, cur.mode(), l.mode())
-			time.AfterFunc(retireDelay, cur.cancel)
-			cur, upgrade, h3Down = e.start(g, l), nil, false
-			if b.opts.Connected != nil {
-				b.opts.Connected(e.name, true)
+		sendCtx, stop := context.WithCancel(cur.ctx)
+		moved := make(chan link, 1)
+		go func() {
+			defer close(moved)
+			select {
+			case l := <-upgrade:
+				moved <- l
+				stop()
+			case <-sendCtx.Done():
 			}
-		case d := <-e.control:
-			err = e.sendQueued(cur.ctx, cur, d)
-		case <-e.data.ready:
-			err = e.sendQueued(cur.ctx, cur)
-		}
-		if err != nil {
+		}()
+		e.sendLoop(sendCtx, cur.ctx, cur, &e.data.lanes[0])
+		stop()
+		l, ok := <-moved
+		if !ok {
 			return h3Down
+		}
+		b.opts.Logf("%s: moved from %s to %s", e.name, cur.mode(), l.mode())
+		closeLanes()
+		time.AfterFunc(retireDelay, cur.cancel)
+		cur, upgrade, h3Down = e.start(ctx, g, l), nil, false
+		if b.opts.Connected != nil {
+			b.opts.Connected(e.name, true)
+		}
+	}
+}
+
+// lanes returns how many connections to use when the first is l.
+func (b *Bind) lanes(l link) int {
+	if ws, ok := l.(*wsLink); ok && ws.client != "" {
+		return b.opts.Connections
+	}
+	return 1
+}
+
+// runLane keeps one more connection to the server open besides first, until ctx is
+// done. After that the connection still receives until linkCtx is done.
+func (e *endpoint) runLane(ctx context.Context, b *Bind, g *generation, linkCtx context.Context, first *wsLink) {
+	backoff := time.Duration(0)
+	for ctx.Err() == nil {
+		dctx, cancel := context.WithTimeout(ctx, dialTimeout)
+		dial := b.dialH1
+		if first.m == modeH2 {
+			dial = b.dialH2
+		}
+		l, err := dial(dctx, e.url, first.client)
+		cancel()
+		if err == nil {
+			start := time.Now()
+			lane := e.data.openLane()
+			s := e.start(linkCtx, g, l)
+			sendCtx, stop := context.WithCancel(ctx)
+			context.AfterFunc(s.ctx, stop)
+			e.sendLoop(sendCtx, s.ctx, s, lane)
+			stop()
+			e.data.closeLane(lane)
+			if ctx.Err() != nil {
+				return
+			}
+			s.cancel()
+			if time.Since(start) >= maxBackoff {
+				backoff = 0
+				continue
+			}
+		}
+		backoff = min(max(backoff*2, minBackoff), maxBackoff)
+		select {
+		case <-ctx.Done():
+		case <-time.After(backoff):
 		}
 	}
 }
@@ -124,7 +189,7 @@ func (e *endpoint) discard(ctx context.Context, wait time.Duration) {
 			return
 		case d := <-e.control:
 			d.free()
-		case <-e.data.ready:
+		case <-e.data.lanes[0].ready:
 			e.data.clear()
 		}
 	}
@@ -170,7 +235,7 @@ func (b *Bind) dial(ctx context.Context, e *endpoint, m mode) (link, error) {
 	case modeH2:
 		return b.dialWebSocket(ctx, e.url)
 	default:
-		return b.dialH1(ctx, e.url)
+		return b.dialH1(ctx, e.url, "")
 	}
 }
 

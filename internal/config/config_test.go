@@ -19,6 +19,7 @@ Path = /tunnel
 DNS = 1.1.1.1, ::1
 NAT = yes
 DirectUDPPorts = 53, 5000-5010
+Connections = 2
 
 [Peer]
 PublicKey = ` + k + `
@@ -37,7 +38,7 @@ PersistentKeepalive = 25
 	if got := c.UAPI(); got != want {
 		t.Errorf("UAPI:\n%s\nwant:\n%s", got, want)
 	}
-	if c.Listen != ":443" || c.Path != "/tunnel" || len(c.Addresses) != 2 || len(c.DNS) != 2 || len(c.DirectUDPPorts) != 2 || c.DirectUDPPorts[1].String() != "5000-5010" || !c.NAT || c.Addresses[1].Bits() != 128 {
+	if c.Listen != ":443" || c.Path != "/tunnel" || len(c.Addresses) != 2 || len(c.DNS) != 2 || len(c.DirectUDPPorts) != 2 || c.DirectUDPPorts[1].String() != "5000-5010" || !c.NAT || c.Connections != 2 || c.Addresses[1].Bits() != 128 {
 		t.Errorf("parsed %+v", c)
 	}
 }
@@ -49,6 +50,7 @@ func TestParseErrors(t *testing.T) {
 		"[Interface]\nPrivateKey=short": "line 2",
 		base + "Listen=:443":            "Cert and Key",
 		base + "Protocols=h2,h1":        "h2, h3",
+		base + "Connections=9":          "from 1 to 8",
 		base + "Bogus=1":                "unknown key",
 		base + "[Peer]\nAllowedIPs=x":   "line 5",
 		base + "[Peer]":                 "PublicKey is required",

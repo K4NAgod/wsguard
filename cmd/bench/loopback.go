@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/K4NAgod/wsguard/httpbind"
+	"github.com/K4NAgod/wsguard/internal/flow"
 	"github.com/K4NAgod/wsguard/internal/selfcert"
 	"github.com/K4NAgod/wsguard/internal/wgtest"
 	"golang.zx2c4.com/wireguard/conn"
@@ -222,7 +223,7 @@ func serveLoopback(ctx context.Context, via string) (server conn.Bind, client fu
 		httpbind.Serve(ctx, l, pc, srvTLS, b)
 		pc.Close()
 	}()
-	return b, func() conn.Bind { return httpbind.New(httpbind.Options{TLSConfig: cliTLS}) },
+	return b, func() conn.Bind { return httpbind.New(httpbind.Options{TLSConfig: cliTLS, Connections: *pool}) },
 		func(uint16) string { return fmt.Sprintf("%s://%s/", via, l.Addr()) }, nil
 }
 
@@ -395,7 +396,7 @@ func clientAddr(i int) netip.Addr { return netip.AddrFrom4([4]byte{10, 77, 1, by
 func upFlood(b conn.Bind, cfg string, t *floodTUN) (*device.Device, error) {
 	t.done, t.events = make(chan struct{}), make(chan tun.Event, 1)
 	t.events <- tun.EventUp
-	dev := device.NewDevice(t, b, device.NewLogger(device.LogLevelSilent, ""))
+	dev := device.NewDevice(flow.Mark(t), b, device.NewLogger(device.LogLevelSilent, ""))
 	if err := errors.Join(dev.IpcSet(cfg), dev.Up()); err != nil {
 		dev.Close()
 		return nil, err
@@ -418,6 +419,7 @@ func ipv4UDP(src, dst netip.Addr, size int) []byte {
 type floodTUN struct {
 	send    *window
 	packet  []byte
+	stream  int
 	windows []*window
 	events  chan tun.Event
 	done    chan struct{}
@@ -435,6 +437,8 @@ func (t *floodTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	}
 	for i := range n {
 		sizes[i] = copy(bufs[i][offset:], t.packet)
+		t.stream = (t.stream + 1) % *streams
+		binary.BigEndian.PutUint16(bufs[i][offset+20:], uint16(t.stream)) // source port
 	}
 	return n, nil
 }

@@ -89,7 +89,7 @@ func newServer(ctx context.Context, h http.Handler) *http.Server {
 		ReadHeaderTimeout: 10 * time.Second,
 		// Close does not end upgraded HTTP/1.1 connections; their context does.
 		BaseContext: func(net.Listener) context.Context { return ctx },
-		ConnContext: func(ctx context.Context, c net.Conn) context.Context { limitUnsent(c); return ctx },
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context { tuneTCP(c); return ctx },
 	}
 }
 

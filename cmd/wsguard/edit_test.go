@@ -182,12 +182,12 @@ func TestEditClient(t *testing.T) {
 		t.Fatal(err, out)
 	}
 	conf := filepath.Join(dir, "client.conf")
-	must(t, conf, "2", "9", "10.9.0.0/24", "2", "7", "http://x", "h3://vpn.example.com/p", "2", "3", "tok", "2", "10", "-", "2", "6", "0", "53, 5000-5010", "3")
+	must(t, conf, "2", "10", "10.9.0.0/24", "2", "8", "http://x", "h3://vpn.example.com/p", "2", "3", "tok", "2", "11", "-", "2", "6", "9", "8", "2", "7", "0", "53, 5000-5010", "3")
 	c, err := parse(newConfFile(read(t, dir, "client.conf")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p := c.Peers[0]; c.Token != "tok" || p.Endpoint != "h3://vpn.example.com/p" || p.AllowedIPs[0].String() != "10.9.0.0/24" || p.Keepalive != 0 || len(c.DirectUDPPorts) != 2 {
+	if p := c.Peers[0]; c.Token != "tok" || p.Endpoint != "h3://vpn.example.com/p" || p.AllowedIPs[0].String() != "10.9.0.0/24" || p.Keepalive != 0 || c.Connections != 8 || len(c.DirectUDPPorts) != 2 {
 		t.Errorf("%+v", c)
 	}
 	// An early end of the input changes nothing.

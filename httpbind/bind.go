@@ -12,7 +12,7 @@
 // while on h2 it keeps probing h3 and moves over once that works. h3:// and h2://
 // endpoints force a mode. wss:// skips the HTTP/2 attempt.
 //
-// Three properties shape the code:
+// Four properties shape the code:
 //
 //   - Send never blocks on the network. Each endpoint has bounded queues that
 //     absorb bursts but drop packets while they stay long, so that TCP inside
@@ -23,6 +23,8 @@
 //     the HTTP connection; the client redials by itself, and the server learns the
 //     new path through normal WireGuard roaming when the client next sends. A
 //     client should send at once, see Options.Connected.
+//   - A WebSocket client uses several connections, which the server treats as one.
+//     A packet lost on one of them does not hold up what travels on the others.
 //   - Switching modes is the same thing as reconnecting, so it is seamless.
 package httpbind
 
@@ -76,6 +78,7 @@ const (
 	defaultQueueLen      = 4096
 	defaultFallbackDelay = time.Second
 	defaultProbeInterval = 2 * time.Minute
+	defaultConnections   = 4
 )
 
 // Options configures a Bind. The zero value is usable.
@@ -92,6 +95,12 @@ type Options struct {
 	FallbackDelay time.Duration
 	// ProbeInterval is how often h3 is retried while on h2.
 	ProbeInterval time.Duration
+	// Connections is how many connections a client uses at once for an endpoint in
+	// the WebSocket modes, at most 8, if the server supports it. Each connection
+	// inside the tunnel uses one of them, and bulk transfers do not use the first.
+	// More of them get closer to the speed of the path when packets are lost, and a
+	// loss delays fewer connections.
+	Connections int
 	// Logf receives connection state changes.
 	Logf func(format string, args ...any)
 	// Connected is called on clients after every connection to an endpoint, named
@@ -112,8 +121,9 @@ type Options struct {
 type Bind struct {
 	opts Options
 
-	mu  sync.Mutex
-	gen *generation // nil while closed
+	mu      sync.Mutex
+	gen     *generation          // nil while closed
+	clients map[string]*endpoint // server side: those that may add connections, by ID
 }
 
 // generation is the state between one Open and the matching Close. WireGuard
@@ -181,6 +191,10 @@ func New(opts Options) *Bind {
 	if opts.ProbeInterval <= 0 {
 		opts.ProbeInterval = defaultProbeInterval
 	}
+	if opts.Connections <= 0 {
+		opts.Connections = defaultConnections
+	}
+	opts.Connections = min(opts.Connections, maxLanes)
 	if opts.Logf == nil {
 		opts.Logf = func(string, ...any) {}
 	}
@@ -191,7 +205,7 @@ func New(opts Options) *Bind {
 	opts.DialTCP = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		c, err := dial(ctx, network, addr)
 		if err == nil {
-			limitUnsent(c)
+			tuneTCP(c)
 		}
 		return c, err
 	}
@@ -203,7 +217,7 @@ func New(opts Options) *Bind {
 	if opts.ListenUDP == nil {
 		opts.ListenUDP = func(netip.Addr) (net.PacketConn, error) { return net.ListenUDP("udp", nil) }
 	}
-	return &Bind{opts: opts}
+	return &Bind{opts: opts, clients: map[string]*endpoint{}}
 }
 
 // Open implements conn.Bind. There is no port to listen on, so port is echoed.
@@ -326,6 +340,10 @@ func (b *Bind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if r.Header.Get("Sec-WebSocket-Protocol") == joinProtocol {
+		b.serveLane(w, r, g, accept)
+		return
+	}
 	l, err := accept(w, r)
 	if err != nil {
 		b.opts.Logf("%s: %v", logAddr(r), err)
@@ -341,30 +359,58 @@ func (b *Bind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sendQueues: b.newQueues(),
 		ctx:        ctx,
 	}
+	if ws, ok := l.(*wsLink); ok && ws.client != "" {
+		b.mu.Lock()
+		b.clients[ws.client] = ep
+		b.mu.Unlock()
+		defer func() {
+			b.mu.Lock()
+			delete(b.clients, ws.client)
+			b.mu.Unlock()
+		}()
+	}
 	b.opts.Logf("%s: connected via %s", logAddr(r), l.mode())
+	ep.serve(ctx, cancel, l, g, &ep.data.lanes[0])
+	b.opts.Logf("%s: disconnected", logAddr(r))
+}
+
+// serveLane adds a connection to those of a client that is already here.
+func (b *Bind) serveLane(w http.ResponseWriter, r *http.Request, g *generation, accept acceptFunc) {
+	b.mu.Lock()
+	ep := b.clients[r.Header.Get(clientHeader)]
+	b.mu.Unlock()
+	if ep == nil {
+		http.NotFound(w, r)
+		return
+	}
+	lane := ep.data.openLane()
+	if lane == nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer ep.data.closeLane(lane)
+	l, err := accept(w, r)
+	if err != nil {
+		b.opts.Logf("%s: %v", logAddr(r), err)
+		return
+	}
+	ctx, cancel := context.WithCancel(ep.ctx)
+	defer cancel()
+	defer context.AfterFunc(r.Context(), cancel)()
+	ep.serve(ctx, cancel, l, g, lane)
+}
+
+// serve runs one connection of a client until it closes.
+func (e *endpoint) serve(ctx context.Context, cancel context.CancelFunc, l link, g *generation, lane *lane) {
 	sender := make(chan struct{})
 	go func() {
 		defer close(sender)
 		defer cancel()
-		for {
-			var err error
-			select {
-			case <-ctx.Done():
-				return
-			case d := <-ep.control:
-				err = ep.sendQueued(ctx, l, d)
-			case <-ep.data.ready:
-				err = ep.sendQueued(ctx, l)
-			}
-			if err != nil {
-				return
-			}
-		}
+		e.sendLoop(ctx, ctx, l, lane)
 	}()
-	readLoop(ctx, l, g, ep) // closes l, which ends a send in progress
+	readLoop(ctx, l, g, e) // closes l, which ends a send in progress
 	cancel()
-	<-sender // w must not be used after the handler has returned
-	b.opts.Logf("%s: disconnected", logAddr(r))
+	<-sender // the ResponseWriter must not be used after the handler has returned
 }
 
 // logAddr is the client's address for log messages. Behind a proxy the port is
@@ -410,8 +456,8 @@ func isControl(p []byte) bool {
 
 // sendQueued sends first, which came from q.control, and whatever else is already
 // queued, except the data that AQM drops. It does not wait for more, so batching
-// costs no latency. To be called without first when q.data is ready.
-func (q *sendQueues) sendQueued(ctx context.Context, l link, first ...datagram) error {
+// costs no latency. To be called without first when lane is ready.
+func (q *sendQueues) sendQueued(ctx context.Context, l link, lane *lane, first ...datagram) error {
 	batch, size := make([]datagram, 0, sendBatch), 0
 	add := func(d datagram) {
 		batch = append(batch, d)
@@ -428,8 +474,8 @@ func (q *sendQueues) sendQueued(ctx context.Context, l link, first ...datagram) 
 			more = false
 		}
 	}
-	// If there is more data than fits, this makes q.data ready again.
-	batch = q.data.pop(batch, size, time.Now())
+	// If there is more data than fits, this makes lane ready again.
+	batch = q.data.pop(lane, batch, size, time.Now())
 	if len(batch) == 0 {
 		return nil
 	}
@@ -438,6 +484,25 @@ func (q *sendQueues) sendQueued(ctx context.Context, l link, first ...datagram) 
 		d.free()
 	}
 	return err
+}
+
+// sendLoop sends what is queued for lane, until ctx is done or l fails. It uses
+// linkCtx for sending, since canceling that breaks the link.
+func (q *sendQueues) sendLoop(ctx, linkCtx context.Context, l link, lane *lane) {
+	for {
+		var err error
+		select {
+		case <-ctx.Done():
+			return
+		case d := <-q.control:
+			err = q.sendQueued(linkCtx, l, lane, d)
+		case <-lane.ready:
+			err = q.sendQueued(linkCtx, l, lane)
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 // readLoop delivers datagrams to g until the link fails, then closes it.

@@ -43,8 +43,9 @@ var (
 	rack     = flag.Bool("rack", false, "use gVisor's RACK recovery on the emulated hosts")
 	unsent   = flag.Int("unsent", 32<<10, "emulate the limit for unsent TCP data that Linux has, in bytes; 0 for none")
 	probeLen = flag.Int("probe", 200, "bytes in the packets that measure latency under load, at least 12")
-	streams  = flag.Int("streams", 1, "TCP connections of the emulated bulk transfer")
+	streams  = flag.Int("streams", 1, "connections inside the tunnel in the bulk transfer")
 	conns    = flag.Int("conns", 0, "short TCP connections to open per second during the bulk transfer")
+	pool     = flag.Int("pool", 0, "WebSocket connections per client; 0 for the default")
 	profile  = flag.String("cpuprofile", "", "write a CPU profile to this file")
 	only     = flag.String("only", "", "with -loopback, run just the tests whose name contains this")
 	mtu      = flag.Int("mtu", 1280, "MTU inside the tunnel")
@@ -212,9 +213,10 @@ func emulate(transport string, loss float64, seed uint64) (result, error) {
 		b := httpbind.New(httpbind.Options{})
 		go httpbind.Serve(ctx, l, pc, srvTLS, b)
 		sb, cb = b, httpbind.New(httpbind.Options{
-			TLSConfig: cliTLS,
-			DialTCP:   client.DialContext,
-			ListenUDP: func(netip.Addr) (net.PacketConn, error) { return client.ListenUDP(0) },
+			TLSConfig:   cliTLS,
+			Connections: *pool,
+			DialTCP:     client.DialContext,
+			ListenUDP:   func(netip.Addr) (net.PacketConn, error) { return client.ListenUDP(0) },
 		})
 		endpoint = fmt.Sprintf("%s://%s/", transport, underServer)
 	}

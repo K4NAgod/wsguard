@@ -70,7 +70,11 @@ func newHost(ip netip.Addr, rack bool) (*Host, error) {
 	if rack {
 		recovery = tcpip.TCPRACKLossDetection
 	}
-	for _, opt := range []tcpip.SettableTransportProtocolOption{&sack, &recovery} {
+	// Windows grow as on Linux; gVisor's defaults would limit long paths.
+	moderate := tcpip.TCPModerateReceiveBufferOption(true)
+	rcv := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 1 << 20, Max: 8 << 20}
+	snd := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: 1 << 20, Max: 6 << 20}
+	for _, opt := range []tcpip.SettableTransportProtocolOption{&sack, &recovery, &moderate, &rcv, &snd} {
 		if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, opt); err != nil {
 			return nil, fmt.Errorf("tcp option: %v", err)
 		}

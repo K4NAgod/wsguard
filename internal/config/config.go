@@ -29,6 +29,8 @@ type Config struct {
 	Token string
 	// Client: pin the server certificate instead of using certificate authorities.
 	CertSHA256 string
+	// Client: how many WebSocket connections to use at once, or 0 for the default.
+	Connections int
 	// Server: Listen accepts HTTPS, with Cert and Key, over H2 (TCP) and H3 (UDP).
 	// ProxyListen accepts cleartext HTTP from a reverse proxy.
 	Listen, ProxyListen, Path, Cert, Key string
@@ -143,6 +145,11 @@ func (c *Config) set(k, v string) (err error) {
 		c.Token = v
 	case "certsha256":
 		c.CertSHA256 = v
+	case "connections":
+		c.Connections, err = strconv.Atoi(v)
+		if err == nil && (c.Connections < 1 || c.Connections > 8) {
+			err = errors.New("must be from 1 to 8")
+		}
 	case "listen":
 		c.Listen = v
 	case "proxylisten":

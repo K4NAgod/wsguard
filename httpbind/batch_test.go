@@ -57,9 +57,10 @@ func TestSendOrder(t *testing.T) {
 	handshake := message(148, 0)
 	handshake[0] = 1
 	send(message(96, 0), handshake, message(32, 0))
-	for len(ep.data.ready) > 0 {
-		<-ep.data.ready
-		if err := ep.sendQueued(t.Context(), l); err != nil {
+	lane := &ep.data.lanes[0]
+	for len(lane.ready) > 0 {
+		<-lane.ready
+		if err := ep.sendQueued(t.Context(), l, lane); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -136,10 +137,16 @@ func TestClientWithoutBatches(t *testing.T) {
 	}
 }
 
-// A server from before batches gets one datagram per message.
-func TestServerWithoutBatches(t *testing.T) {
+// A server from before batches gets one datagram per message, and no older server
+// gets more than one connection.
+func TestOldServers(t *testing.T) {
+	t.Run("without batches", func(t *testing.T) { testOldServer(t) })
+	t.Run("without pool", func(t *testing.T) { testOldServer(t, batchProtocol) })
+}
+
+func testOldServer(t *testing.T, protocols ...string) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ws, err := websocket.Accept(w, r, nil)
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: protocols})
 		if err != nil {
 			return
 		}
@@ -159,11 +166,14 @@ func TestServerWithoutBatches(t *testing.T) {
 	b := New(Options{TLSConfig: &tls.Config{InsecureSkipVerify: true}})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	l, err := b.dialH1(ctx, u)
+	l, err := b.dialH1(ctx, u, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.close()
+	if n := b.lanes(l); n != 1 || l.(*wsLink).batched != (len(protocols) > 0) {
+		t.Errorf("%d connections, batches: %v", n, l.(*wsLink).batched)
+	}
 	want := [][]byte{message(1312, 1), message(96, 2)}
 	if err := l.send(ctx, []datagram{copyDatagram(want[0]), copyDatagram(want[1])}); err != nil {
 		t.Fatal(err)

@@ -195,8 +195,10 @@ func run(ctx context.Context, cfg *config.Config, opts httpbind.Options, dev tun
 			return err
 		}
 	}
+	var wg *device.Device
+	opts.Connected = func(endpoint string, moved bool) { greet(wg, cfg, endpoint, !moved) }
 	bind := httpbind.New(opts)
-	wg := device.NewDevice(dev, bind, logger)
+	wg = device.NewDevice(dev, bind, logger)
 	defer wg.Close()
 	if err := wg.IpcSet(cfg.UAPI()); err != nil {
 		return err
@@ -248,8 +250,20 @@ func run(ctx context.Context, cfg *config.Config, opts httpbind.Options, dev tun
 		if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
 			log.Printf("certificate valid until %s", leaf.NotAfter.Format(time.DateOnly))
 		}
+		sctx, stop := context.WithCancel(ctx)
+		served := make(chan struct{})
 		go func() {
-			serveErr <- httpbind.Serve(ctx, ln, pc, &tls.Config{Certificates: []tls.Certificate{cert}}, handler)
+			defer close(served)
+			serveErr <- httpbind.Serve(sctx, ln, pc, &tls.Config{Certificates: []tls.Certificate{cert}}, handler)
+		}()
+		// Before the sockets close, tell h3 clients that we are leaving. They would
+		// only notice by a timeout otherwise.
+		defer func() {
+			stop()
+			select {
+			case <-served:
+			case <-time.After(2 * time.Second):
+			}
 		}()
 	}
 
@@ -260,6 +274,12 @@ func run(ctx context.Context, cfg *config.Config, opts httpbind.Options, dev tun
 		return err
 	}
 	log.Print("tunnel is up; press Ctrl-C to stop")
+	// Connect even if there is nothing to send yet, so that the server can reach us.
+	for _, p := range cfg.Peers {
+		if p.Endpoint != "" {
+			greet(wg, cfg, p.Endpoint, false)
+		}
+	}
 	select {
 	case <-ctx.Done():
 		return nil
@@ -270,6 +290,25 @@ func run(ctx context.Context, cfg *config.Config, opts httpbind.Options, dev tun
 			return nil
 		}
 		return err
+	}
+}
+
+// greet sends a WireGuard message to the peers at endpoint, so that they learn how
+// to reach us: a keepalive, or a handshake if there is no session. With renew there
+// is always a handshake. Expiring the session first matters, since WireGuard would
+// otherwise skip a handshake within 5 seconds of the last one.
+func greet(wg *device.Device, cfg *config.Config, endpoint string, renew bool) {
+	for _, p := range cfg.Peers {
+		var pk device.NoisePublicKey
+		if p.Endpoint != endpoint || pk.FromHex(p.PublicKey) != nil {
+			continue
+		}
+		if peer := wg.LookupPeer(pk); peer != nil {
+			if renew {
+				peer.ExpireCurrentKeypairs()
+			}
+			peer.SendKeepalive()
+		}
 	}
 }
 

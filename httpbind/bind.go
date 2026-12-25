@@ -19,8 +19,9 @@
 //     the tunnel gets a loss signal instead of ever-growing delay. WireGuard's
 //     handshakes and keepalives have a queue of their own, which goes first.
 //   - A broken connection is not a broken tunnel. The WireGuard session outlives
-//     the HTTP connection; the client redials when it next has something to send,
-//     and the server learns the new path through normal WireGuard roaming.
+//     the HTTP connection; the client redials by itself, and the server learns the
+//     new path through normal WireGuard roaming when the client next sends. A
+//     client should send at once, see Options.Connected.
 //   - Switching modes is the same thing as reconnecting, so it is seamless.
 package httpbind
 
@@ -86,6 +87,12 @@ type Options struct {
 	ProbeInterval time.Duration
 	// Logf receives connection state changes.
 	Logf func(format string, args ...any)
+	// Connected is called on clients after every connection to an endpoint, named
+	// as it was configured. The server cannot reach the client before it has
+	// received a WireGuard message on that connection, so this should send one: a
+	// handshake, as the server may have restarted and lost the session, or any
+	// message if moved is set, which means that a working connection was replaced.
+	Connected func(endpoint string, moved bool)
 
 	// Resolve, DialTCP and ListenUDP replace the operating system's name lookup and
 	// sockets on clients. ListenUDP returns a socket for reaching server.

@@ -37,57 +37,94 @@ func (e *endpoint) start(g *generation, l link) *session {
 	return s
 }
 
-// runClient writes queued datagrams, dialing on demand, until g is closed.
+// runClient keeps e connected and writes queued datagrams, until g is closed. It
+// starts when there is first something to send. From then on it redials at once
+// when a connection is lost, since the server cannot reach this side otherwise.
 func (e *endpoint) runClient(b *Bind, g *generation) {
-	var (
-		cur     *session
-		upgrade <-chan link // yields an h3 link while cur is an h2 fallback
-		h3Down  bool        // the last h3 attempt failed; do not wait for the next
-		backoff time.Duration
-		retryAt time.Time
-	)
+	h3Down := false // the last h3 attempt failed; do not wait for the next
+	backoff := time.Duration(0)
+	for g.ctx.Err() == nil {
+		l, pending, err := b.connect(g.ctx, e, h3Down)
+		if err == nil {
+			b.opts.Logf("%s: connected via %s", e.name, l.mode())
+			start := time.Now()
+			h3Down = e.runSession(b, g, l, pending)
+			if time.Since(start) >= maxBackoff {
+				backoff = 0
+				continue
+			}
+		}
+		backoff = min(max(backoff*2, minBackoff), maxBackoff)
+		if err != nil && g.ctx.Err() == nil {
+			b.opts.Logf("%s: %v; retrying in %v", e.name, err, backoff)
+		}
+		e.discard(g.ctx, backoff)
+	}
+}
+
+// runSession uses l, and in auto mode any h3 link that can replace it, until the
+// connection is lost. It reports whether h3 was unavailable at the end.
+func (e *endpoint) runSession(b *Bind, g *generation, l link, pending *attempt) (h3Down bool) {
+	cur := e.start(g, l)
+	defer func() { cur.cancel() }()
+	var upgrade <-chan link // yields an h3 link while cur is an h2 fallback
+	if e.mode == modeAuto && l.mode() != modeH3 {
+		h3Down = true
+		upgrade = b.probeH3(cur.ctx, e, pending)
+	}
+	if b.opts.Connected != nil {
+		// A handshake from before would make the server ignore the new one, as
+		// WireGuard limits how fast they may follow each other.
+		e.discardControl()
+		b.opts.Connected(e.name, false)
+	}
 	for {
 		var d datagram
 		select {
-		case <-g.ctx.Done():
-			return
+		case <-cur.ctx.Done():
+			return h3Down
 		case l := <-upgrade:
 			b.opts.Logf("%s: moved from %s to %s", e.name, cur.mode(), l.mode())
 			time.AfterFunc(retireDelay, cur.cancel)
 			cur, upgrade, h3Down = e.start(g, l), nil, false
+			if b.opts.Connected != nil {
+				b.opts.Connected(e.name, true)
+			}
 			continue
 		case d = <-e.control:
 		case d = <-e.data:
 		}
-
-		if cur == nil || cur.ctx.Err() != nil {
-			cur, upgrade = nil, nil
-			if time.Now().Before(retryAt) {
-				d.free()
-				continue
-			}
-			l, pending, err := b.connect(g.ctx, e, h3Down)
-			if err != nil {
-				backoff = min(max(backoff*2, minBackoff), maxBackoff)
-				retryAt = time.Now().Add(backoff)
-				d.free()
-				if g.ctx.Err() == nil {
-					b.opts.Logf("%s: %v; retrying in %v", e.name, err, backoff)
-				}
-				continue
-			}
-			b.opts.Logf("%s: connected via %s", e.name, l.mode())
-			backoff = 0
-			cur = e.start(g, l)
-			if e.mode == modeAuto {
-				h3Down = l.mode() != modeH3
-				if h3Down {
-					upgrade = b.probeH3(cur.ctx, e, pending)
-				}
-			}
-		}
 		if err := e.sendQueued(cur.ctx, cur, d); err != nil {
-			cur.cancel()
+			return h3Down
+		}
+	}
+}
+
+func (e *endpoint) discardControl() {
+	for {
+		select {
+		case d := <-e.control:
+			d.free()
+		default:
+			return
+		}
+	}
+}
+
+// discard drops what is queued for the given time.
+func (e *endpoint) discard(ctx context.Context, wait time.Duration) {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			return
+		case d := <-e.control:
+			d.free()
+		case d := <-e.data:
+			d.free()
 		}
 	}
 }

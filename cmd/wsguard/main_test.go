@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,26 +47,9 @@ func TestRun(t *testing.T) {
 }
 
 func testRun(t *testing.T, protocols, scheme string) (tcpOpen, udpOpen bool) {
-	dir := t.TempDir()
-	certPEM, keyPEM, err := selfcert.Generate([]string{"127.0.0.1"}, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, key := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
-	for f, b := range map[string][]byte{cert: certPEM, key: keyPEM} {
-		if err := os.WriteFile(f, b, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	block, _ := pem.Decode(certPEM)
+	cert, key, pin, addr := newServer(t)
 	keyA, pubA := newKeyPair()
 	keyB, pubB := newKeyPair()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	l.Close()
 
 	server := start(t, fmt.Sprintf(`[Interface]
 PrivateKey = %s
@@ -90,7 +74,7 @@ PublicKey = %s
 AllowedIPs = 10.9.0.0/24
 Endpoint = %s://%s/secret
 PersistentKeepalive = 25
-`, keyB, selfcert.Pin(block.Bytes), pubA, scheme, addr))
+`, keyB, pin, pubA, scheme, addr))
 
 	sl, err := server.ListenTCP(netip.MustParseAddrPort("10.9.0.1:7"))
 	if err != nil {
@@ -125,7 +109,38 @@ PersistentKeepalive = 25
 	return tcpOpen, udpOpen
 }
 
+// newServer returns the files and the pin of a new certificate, and a free address.
+func newServer(t *testing.T) (cert, key, pin, addr string) {
+	t.Helper()
+	dir := t.TempDir()
+	certPEM, keyPEM, err := selfcert.Generate([]string{"127.0.0.1"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, key = filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	for f, b := range map[string][]byte{cert: certPEM, key: keyPEM} {
+		if err := os.WriteFile(f, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	block, _ := pem.Decode(certPEM)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr = l.Addr().String()
+	l.Close()
+	return cert, key, selfcert.Pin(block.Bytes), addr
+}
+
 func start(t *testing.T, text string) *wgtest.Net {
+	t.Helper()
+	tnet, _ := startStop(t, text)
+	return tnet
+}
+
+// startStop also returns a function that stops the tunnel early.
+func startStop(t *testing.T, text string) (*wgtest.Net, func()) {
 	t.Helper()
 	cfg, err := config.Parse(strings.NewReader(text))
 	if err != nil {
@@ -145,13 +160,75 @@ func start(t *testing.T, text string) *wgtest.Net {
 	case err := <-done:
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	stop := sync.OnceFunc(func() {
 		cancel()
 		if err := <-done; err != nil {
 			t.Error(err)
 		}
 	})
-	return tnet
+	t.Cleanup(stop)
+	return tnet, stop
+}
+
+// A restarted server knows neither the client's address nor its WireGuard session.
+// The client must come back by itself, even if it has nothing to send and no
+// PersistentKeepalive, or the server cannot reach it.
+func TestServerRestart(t *testing.T) {
+	for _, scheme := range []string{"wss", "h2", "h3", "https"} {
+		for _, sender := range []string{"server", "client"} {
+			t.Run(scheme+", "+sender+" sends", func(t *testing.T) {
+				t.Parallel()
+				testServerRestart(t, scheme, sender == "server")
+			})
+		}
+	}
+}
+
+func testServerRestart(t *testing.T, scheme string, serverSends bool) {
+	cert, key, pin, addr := newServer(t)
+	keyA, pubA := newKeyPair()
+	keyB, pubB := newKeyPair()
+
+	serverConfig := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = 10.9.0.1/24\nListen = %s\nToken = tok\nCert = %s\nKey = %s\n"+
+		"[Peer]\nPublicKey = %s\nAllowedIPs = 10.9.0.2/32\n", keyA, addr, cert, key, pubB)
+	server, stop := startStop(t, serverConfig)
+	client := start(t, fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = 10.9.0.2/24\nToken = tok\nCertSHA256 = %s\n"+
+		"[Peer]\nPublicKey = %s\nAllowedIPs = 10.9.0.0/24\nEndpoint = %s://%s\n", keyB, pin, pubA, scheme, addr))
+	reach(t, client, server, "10.9.0.1")
+
+	stop()
+	time.Sleep(time.Second) // long enough for a failed attempt to reconnect
+	server, _ = startStop(t, serverConfig)
+	begin := time.Now()
+	if serverSends {
+		reach(t, server, client, "10.9.0.2")
+	} else {
+		reach(t, client, server, "10.9.0.1")
+	}
+	t.Logf("recovered in %v", time.Since(begin).Round(10*time.Millisecond))
+}
+
+// reach waits until a TCP connection through the tunnel works.
+func reach(t *testing.T, from, to *wgtest.Net, addr string) {
+	t.Helper()
+	at := netip.AddrPortFrom(netip.MustParseAddr(addr), 7)
+	l, err := to.ListenTCP(at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	for deadline := time.Now().Add(12 * time.Second); ; {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		c, err := from.DialTCP(ctx, at)
+		cancel()
+		if err == nil {
+			c.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s is unreachable: %v", addr, err)
+		}
+	}
 }
 
 func TestSelectRoutes(t *testing.T) {

@@ -336,7 +336,9 @@ func (b *Bind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ctx:        ctx,
 	}
 	b.opts.Logf("%s: connected via %s", logAddr(r), l.mode())
+	sender := make(chan struct{})
 	go func() {
+		defer close(sender)
 		defer cancel()
 		for {
 			var err error
@@ -353,7 +355,9 @@ func (b *Bind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	readLoop(ctx, l, g, ep)
+	readLoop(ctx, l, g, ep) // closes l, which ends a send in progress
+	cancel()
+	<-sender // w must not be used after the handler has returned
 	b.opts.Logf("%s: disconnected", logAddr(r))
 }
 

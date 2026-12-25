@@ -130,8 +130,10 @@ func up(ctx context.Context, file string, verbose bool, started func()) error {
 	}
 	if cfg.MTU == 0 {
 		cfg.MTU = httpbind.MTU
-	} else if cfg.MTU > httpbind.MTU {
-		log.Printf("warning: MTU %d exceeds %d; full packets may be dropped on HTTP/3", cfg.MTU, httpbind.MTU)
+	} else if cfg.MTU > httpbind.MaxMTU {
+		log.Printf("warning: MTU %d exceeds %d; full packets will be dropped on HTTP/3", cfg.MTU, httpbind.MaxMTU)
+	} else if cfg.MTU < httpbind.MTU {
+		log.Printf("warning: MTU %d is below %d; some games lose their larger packets", cfg.MTU, httpbind.MTU)
 	}
 	// Relative certificate paths are relative to the configuration file.
 	for _, p := range []*string{&cfg.Cert, &cfg.Key} {

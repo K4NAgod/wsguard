@@ -49,7 +49,7 @@ const (
 	// A batch of queued datagrams that is handed to a link at once ends when it
 	// has this many, or when another full one might not fit in a TLS record.
 	sendBatch      = 128
-	sendBatchBytes = 15 << 10
+	sendBatchBytes = 16<<10 - (MTU + 32) - 2*sendBatch - 64
 	maxBatch       = sendBatchBytes + maxDatagram + 2*sendBatch // with the length of each
 
 	controlQueueLen = 64
@@ -64,8 +64,14 @@ const (
 	// keepalive guarantees within 10 seconds of receiving data.
 	retireDelay = 15 * time.Second
 
-	// MTU is the largest tunnel MTU that always fits an h3 datagram.
-	MTU = 1280
+	// MTU is the recommended tunnel MTU. Its full packets fit an h3 datagram once
+	// QUIC has found that the path carries 1500 bytes. With a smaller one, routers
+	// drop large UDP packets that must not be fragmented, and few games adapt to
+	// that: Steam's network library sends up to 1328 bytes with headers.
+	MTU = 1360
+
+	// MaxMTU is the largest tunnel MTU that h3 can carry at all, in two datagrams.
+	MaxMTU = 2500
 
 	defaultQueueLen      = 4096
 	defaultFallbackDelay = time.Second

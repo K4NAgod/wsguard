@@ -47,7 +47,7 @@ var (
 	conns    = flag.Int("conns", 0, "short TCP connections to open per second during the bulk transfer")
 	profile  = flag.String("cpuprofile", "", "write a CPU profile to this file")
 	only     = flag.String("only", "", "with -loopback, run just the tests whose name contains this")
-	mtu      = flag.Int("mtu", httpbind.MTU, "MTU inside the tunnel")
+	mtu      = flag.Int("mtu", 1280, "MTU inside the tunnel")
 	vias     = flag.String("via", "tcp,udp,h3,h2", "transports to compare")
 	lossList = flag.String("loss", "0,0.1,1,3", "loss rates to emulate, in percent")
 )

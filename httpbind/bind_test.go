@@ -1,6 +1,7 @@
 package httpbind_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -287,9 +288,9 @@ func TestDownUp(t *testing.T) {
 	echo(t, c, 16<<10)
 }
 
-// A full packet at httpbind.MTU must fit an h3 datagram on a fresh connection,
-// before path MTU discovery has raised the limit.
-func TestFullPacketFitsH3(t *testing.T) {
+// A full packet at httpbind.MTU must get through h3 on a fresh connection, before
+// path MTU discovery has raised the limit for datagrams.
+func TestFullPacketOnFreshH3(t *testing.T) {
 	t.Parallel()
 	srvTLS, cliTLS, err := selfcert.ForTest("127.0.0.1")
 	if err != nil {
@@ -327,6 +328,54 @@ func TestFullPacketFitsH3(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("full-size packet was dropped")
+	}
+}
+
+// The largest UDP packets of Steam's network library must pass unfragmented, in
+// both directions and in every mode.
+func TestLargeUDP(t *testing.T) {
+	const payload = 1300
+	if httpbind.MTU < payload+28 {
+		t.Fatalf("MTU %d is too small", httpbind.MTU)
+	}
+	for scheme := range modes {
+		t.Run(scheme, func(t *testing.T) {
+			t.Parallel()
+			e := setup(t, scheme, false)
+			at := netip.AddrPortFrom(wgtest.ServerIP, 9)
+			s, err := e.Server.ListenUDP(at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			go func() {
+				buf := make([]byte, 2048)
+				for {
+					n, from, err := s.ReadFrom(buf)
+					if err != nil {
+						return
+					}
+					s.WriteTo(buf[:n], from)
+				}
+			}()
+			c, err := e.Client.DialUDP(at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			const count = 100
+			for i := range count {
+				msg := bytes.Repeat([]byte{byte(i)}, payload)
+				if _, err := c.Write(msg); err != nil {
+					t.Fatal(err)
+				}
+				got := make([]byte, 2048)
+				c.SetReadDeadline(time.Now().Add(10 * time.Second))
+				if n, err := c.Read(got); err != nil || !bytes.Equal(got[:n], msg) {
+					t.Fatalf("packet %d: got %d bytes, %v", i, n, err)
+				}
+			}
+		})
 	}
 }
 

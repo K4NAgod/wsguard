@@ -2,6 +2,7 @@ package httpbind
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -38,7 +39,6 @@ func supportsWebTransport(s *http3.Settings) bool {
 func quicConfig() *quic.Config {
 	return &quic.Config{
 		EnableDatagrams: true,
-		// Large enough for a WireGuard packet at tunnel MTU 1280 from the start.
 		// The handshake pads to this size, so on a path that cannot carry it the
 		// handshake fails and the client falls back to h2.
 		InitialPacketSize:    1350,
@@ -63,6 +63,10 @@ type wtLink struct {
 	ctx     context.Context // done when the session has ended
 	cancel  context.CancelFunc
 	dispose func()
+
+	sent    uint32           // used by send only: number of the last message in parts
+	out     []byte           // used by send only
+	pending [maxPending]part // used by recv only: parts that wait for the other
 }
 
 func newWTLink(str h3Stream, dispose func()) *wtLink {
@@ -84,6 +88,24 @@ func (l *wtLink) close() {
 	l.dispose()
 }
 
+// A message that does not fit a datagram is sent as two parts. That happens until
+// path MTU discovery is done, and on paths with a small MTU. A part begins with a
+// byte that no WireGuard message begins with, so versions that do not know parts
+// drop them, and the number of the message.
+const (
+	firstPart    = 0xf0
+	secondPart   = 0xf1
+	partHeader   = 5
+	maxPending   = 64
+	maxStreamLen = 8 // of the stream number that HTTP/3 puts before each datagram
+)
+
+type part struct {
+	kind   byte
+	number uint32
+	data   []byte
+}
+
 func (l *wtLink) send(_ context.Context, batch []datagram) error {
 	for _, d := range batch {
 		if l.ctx.Err() != nil {
@@ -91,7 +113,31 @@ func (l *wtLink) send(_ context.Context, batch []datagram) error {
 		}
 		err := l.str.SendDatagram(d.bytes())
 		var tooLarge *quic.DatagramTooLargeError
-		if err != nil && !errors.As(err, &tooLarge) { // too large: lost, as above any path MTU
+		if errors.As(err, &tooLarge) {
+			err = l.sendParts(d.bytes(), int(tooLarge.MaxDatagramPayloadSize)-maxStreamLen-partHeader)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *wtLink) sendParts(p []byte, size int) error {
+	if size <= 0 || len(p) > 2*size {
+		return nil // lost, as above any path MTU
+	}
+	size = min(size, len(p))
+	l.sent++
+	for i, data := range [][]byte{p[:size], p[size:]} {
+		l.out = binary.BigEndian.AppendUint32(append(l.out[:0], firstPart+byte(i)), l.sent)
+		l.out = append(l.out, data...)
+		err := l.str.SendDatagram(l.out)
+		var tooLarge *quic.DatagramTooLargeError
+		if errors.As(err, &tooLarge) { // the path MTU has just shrunk
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -103,11 +149,34 @@ func (l *wtLink) recv(ctx context.Context) (datagram, error) {
 	rctx, cancel := context.WithCancel(l.ctx)
 	defer cancel()
 	defer context.AfterFunc(ctx, cancel)()
-	p, err := l.str.ReceiveDatagram(rctx)
-	if err != nil {
-		return datagram{}, err
+	for {
+		p, err := l.str.ReceiveDatagram(rctx)
+		if err != nil {
+			return datagram{}, err
+		}
+		if p = l.join(p); p != nil {
+			return copyDatagram(p), nil
+		}
 	}
-	return copyDatagram(p), nil
+}
+
+// join returns p, or if p is a part, the whole message once it has both.
+func (l *wtLink) join(p []byte) []byte {
+	if len(p) < partHeader || p[0] != firstPart && p[0] != secondPart {
+		return p
+	}
+	b := part{p[0], binary.BigEndian.Uint32(p[1:]), p[partHeader:]}
+	slot := &l.pending[b.number%maxPending]
+	a := *slot
+	if a.kind == 0 || a.number != b.number || a.kind == b.kind {
+		*slot = b
+		return nil
+	}
+	*slot = part{}
+	if a.kind == secondPart {
+		a, b = b, a
+	}
+	return slices.Concat(a.data, b.data)
 }
 
 func (b *Bind) dialH3(ctx context.Context, u *url.URL) (_ link, err error) {

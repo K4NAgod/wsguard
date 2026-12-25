@@ -37,7 +37,7 @@ func TestDisconnectWhileSending(t *testing.T) {
 	for _, m := range []mode{modeH1, modeH2, modeH3} {
 		t.Run(m.String(), func(t *testing.T) {
 			for range 100 {
-				l, err := client.dial(t.Context(), &endpoint{url: u}, m)
+				l, err := client.dial(t.Context(), &lane{endpoint: &endpoint{url: u}, first: true}, m)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha1"
 	"crypto/tls"
 	"encoding/base64"
@@ -33,28 +32,27 @@ func init() { xconnect.Restore() }
 // work per message. A peer that does not know it gets one datagram per message.
 const batchProtocol = "batch"
 
-// poolProtocol is batchProtocol with a server that takes more connections for the
-// same client. The client names itself in clientHeader, with a random ID that is
-// new for each first connection. The others have joinProtocol and the same ID, and
-// end with the first.
+// laneProtocol is batchProtocol with a server that knows about lanes. The header has
+// the lane's ID.
 const (
-	poolProtocol = "pool"
-	joinProtocol = "join"
-	clientHeader = "Wsguard-Client"
+	laneProtocol = "lanes"
+	laneHeader   = "Wsguard-Lane"
 )
 
-var serverProtocols = []string{poolProtocol, batchProtocol, joinProtocol}
+var errNoLanes = errors.New("the server does not support several connections")
 
-// protocols returns the subprotocols and headers of a client's first connection, or
-// of one that joins the client with the ID join.
-func (b *Bind) protocols(join string) ([]string, http.Header) {
-	h := b.requestHeader()
-	if join != "" {
-		h.Set(clientHeader, join)
-		return []string{joinProtocol}, h
+// dialOptions returns what to ask for on a new connection for e.
+func (b *Bind) dialOptions(e *lane, tr http.RoundTripper) *websocket.DialOptions {
+	o := &websocket.DialOptions{
+		HTTPClient:   &http.Client{Transport: tr},
+		HTTPHeader:   b.requestHeader(),
+		Subprotocols: []string{batchProtocol},
 	}
-	h.Set(clientHeader, rand.Text())
-	return []string{poolProtocol, batchProtocol}, h
+	if e.id != "" {
+		o.HTTPHeader.Set(laneHeader, e.id)
+		o.Subprotocols = []string{laneProtocol, batchProtocol}
+	}
+	return o
 }
 
 // wsLink carries datagrams in binary WebSocket messages.
@@ -64,20 +62,15 @@ type wsLink struct {
 	m      mode
 	cancel context.CancelFunc // stops the pinger
 
-	client  string       // the client's ID, if more connections may join this one
-	batched bool         // speaks batchProtocol, or one based on it
+	batched bool         // speaks batchProtocol or laneProtocol
 	out     []byte       // used by send only
 	in      bytes.Buffer // used by recv only: rest of the last message
 }
 
-// newWSLink takes the header of the client's request.
-func newWSLink(ws *websocket.Conn, conn *corkedConn, m mode, h http.Header, ping bool) *wsLink {
+func newWSLink(ws *websocket.Conn, conn *corkedConn, m mode, ping bool) *wsLink {
 	ws.SetReadLimit(maxDatagram)
 	ctx, cancel := context.WithCancel(context.Background())
 	l := &wsLink{ws: ws, conn: conn, m: m, cancel: cancel, batched: ws.Subprotocol() != ""}
-	if ws.Subprotocol() == poolProtocol {
-		l.client = h.Get(clientHeader)
-	}
 	if l.batched {
 		ws.SetReadLimit(maxBatch)
 	}
@@ -85,6 +78,15 @@ func newWSLink(ws *websocket.Conn, conn *corkedConn, m mode, h http.Header, ping
 		go l.ping(ctx)
 	}
 	return l
+}
+
+// newClientLink fails if e needs a server that knows about lanes, and this one does not.
+func newClientLink(e *lane, ws *websocket.Conn, conn *corkedConn, m mode) (link, error) {
+	if !e.first && ws.Subprotocol() != laneProtocol {
+		ws.CloseNow()
+		return nil, errNoLanes
+	}
+	return newWSLink(ws, conn, m, true), nil
 }
 
 func (l *wsLink) mode() mode { return l.m }
@@ -177,12 +179,12 @@ func (l *wsLink) ping(ctx context.Context) {
 // 8441 says so in its first SETTINGS frame. One that has it can still fail to
 // reach a server behind it that way, so any refusal leads to HTTP/1.1. A failure
 // to connect does not: it says nothing about what the server supports.
-func (b *Bind) dialWebSocket(ctx context.Context, u *url.URL) (link, error) {
-	l, h2Err := b.dialH2(ctx, u, "")
+func (b *Bind) dialWebSocket(ctx context.Context, e *lane) (link, error) {
+	l, h2Err := b.dialH2(ctx, e)
 	if !errors.Is(h2Err, errNoH2WebSocket) {
 		return l, h2Err
 	}
-	l, h1Err := b.dialH1(ctx, u, "")
+	l, h1Err := b.dialH1(ctx, e)
 	if h1Err != nil {
 		return nil, errors.Join(h2Err, fmt.Errorf("HTTP/1.1: %w", h1Err))
 	}
@@ -194,31 +196,27 @@ var errNoH2WebSocket = errors.New("no WebSocket over HTTP/2")
 
 // ---- HTTP/1.1 (RFC 6455) ----
 
-func (b *Bind) dialH1(ctx context.Context, u *url.URL, join string) (link, error) {
-	protocols, header := b.protocols(join)
+func (b *Bind) dialH1(ctx context.Context, e *lane) (link, error) {
+	u := e.url
 	tr := &http.Transport{
 		DialContext:     b.opts.DialTCP,
 		TLSClientConfig: b.clientTLS(u, "http/1.1"),
 	}
 	c := &corkedConn{}
-	ws, _, err := websocket.Dial(ctx, "wss://"+u.Host+u.RequestURI(), &websocket.DialOptions{
-		HTTPClient:   &http.Client{Transport: corkedTransport{tr, c}},
-		HTTPHeader:   header,
-		Subprotocols: protocols,
-	})
+	ws, _, err := websocket.Dial(ctx, "wss://"+u.Host+u.RequestURI(), b.dialOptions(e, corkedTransport{tr, c}))
 	if err != nil {
 		return nil, err
 	}
-	return newWSLink(ws, c, modeH1, header, true), nil
+	return newClientLink(e, ws, c, modeH1)
 }
 
 func acceptH1(w http.ResponseWriter, r *http.Request) (link, error) {
 	h := &corkedHijacker{ResponseWriter: w}
-	ws, err := websocket.Accept(h, r, &websocket.AcceptOptions{Subprotocols: serverProtocols})
+	ws, err := websocket.Accept(h, r, &websocket.AcceptOptions{Subprotocols: []string{laneProtocol, batchProtocol}})
 	if err != nil {
 		return nil, err
 	}
-	return newWSLink(ws, &h.conn, modeH1, r.Header, false), nil
+	return newWSLink(ws, &h.conn, modeH1, false), nil
 }
 
 // corkedTransport and corkedHijacker put a corkedConn below the websocket package,
@@ -261,20 +259,15 @@ func (h *corkedHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 // the bytes are the same, so both sides translate between that handshake and an
 // extended CONNECT stream, and leave the framing to the package.
 
-func (b *Bind) dialH2(ctx context.Context, u *url.URL, join string) (link, error) {
-	protocols, header := b.protocols(join)
-	hu := *u
+func (b *Bind) dialH2(ctx context.Context, e *lane) (link, error) {
+	hu := *e.url
 	hu.Scheme = "https"
 	c := &corkedConn{}
-	ws, _, err := websocket.Dial(ctx, hu.String(), &websocket.DialOptions{
-		HTTPClient:   &http.Client{Transport: corkedTransport{h2Upgrader{b}, c}},
-		HTTPHeader:   header,
-		Subprotocols: protocols,
-	})
+	ws, _, err := websocket.Dial(ctx, hu.String(), b.dialOptions(e, corkedTransport{h2Upgrader{b}, c}))
 	if err != nil {
 		return nil, err
 	}
-	return newWSLink(ws, c, modeH2, header, true), nil
+	return newClientLink(e, ws, c, modeH2)
 }
 
 // h2Upgrader answers an HTTP/1.1 WebSocket upgrade request by opening an extended
@@ -326,11 +319,11 @@ func acceptH2(w http.ResponseWriter, r *http.Request) (link, error) {
 	}
 	r.ProtoMajor, r.ProtoMinor = 1, 1
 	h := &h2Hijacker{ResponseWriter: w, body: r.Body}
-	ws, err := websocket.Accept(h, r, &websocket.AcceptOptions{Subprotocols: serverProtocols})
+	ws, err := websocket.Accept(h, r, &websocket.AcceptOptions{Subprotocols: []string{laneProtocol, batchProtocol}})
 	if err != nil {
 		return nil, err
 	}
-	return newWSLink(ws, &h.conn, modeH2, r.Header, false), nil
+	return newWSLink(ws, &h.conn, modeH2, false), nil
 }
 
 // h2Hijacker makes an extended CONNECT stream look like a hijackable HTTP/1.1
@@ -409,10 +402,8 @@ func hostPort(u *url.URL) string {
 	return net.JoinHostPort(u.Hostname(), port)
 }
 
-type acceptFunc func(http.ResponseWriter, *http.Request) (link, error)
-
 // acceptor returns the function that accepts r's kind of tunnel, or nil.
-func acceptor(r *http.Request) acceptFunc {
+func acceptor(r *http.Request) func(http.ResponseWriter, *http.Request) (link, error) {
 	connect := r.Method == http.MethodConnect
 	switch {
 	case r.ProtoMajor == 3 || isWebTransport(r):

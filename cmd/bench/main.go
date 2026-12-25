@@ -45,7 +45,7 @@ var (
 	probeLen = flag.Int("probe", 200, "bytes in the packets that measure latency under load, at least 12")
 	streams  = flag.Int("streams", 1, "connections inside the tunnel in the bulk transfer")
 	conns    = flag.Int("conns", 0, "short TCP connections to open per second during the bulk transfer")
-	pool     = flag.Int("pool", 0, "WebSocket connections per client; 0 for the default")
+	pool     = flag.Int("pool", 1, "WebSocket connections per client")
 	profile  = flag.String("cpuprofile", "", "write a CPU profile to this file")
 	only     = flag.String("only", "", "with -loopback, run just the tests whose name contains this")
 	mtu      = flag.Int("mtu", 1280, "MTU inside the tunnel")

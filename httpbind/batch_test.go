@@ -57,13 +57,14 @@ func TestSendOrder(t *testing.T) {
 	handshake := message(148, 0)
 	handshake[0] = 1
 	send(message(96, 0), handshake, message(32, 0))
-	for len(ep.data) > 0 {
-		if err := ep.sendQueued(t.Context(), l, <-ep.data); err != nil {
+	for len(ep.data.ready) > 0 {
+		<-ep.data.ready
+		if err := ep.sendQueued(t.Context(), l); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// Control messages go first; other small ones keep their place.
-	if got := l.batches[0]; !slices.Equal(got[:4], []int{full, 148, 32, full}) {
+	if got := l.batches[0]; !slices.Equal(got[:3], []int{148, 32, full}) {
 		t.Errorf("first batch: %v", got)
 	}
 	if last := l.batches[len(l.batches)-1]; len(l.batches) != 3 || last[len(last)-1] != 96 {

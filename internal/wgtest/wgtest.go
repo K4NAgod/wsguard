@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 
+	"github.com/K4NAgod/wsguard/internal/flow"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 )
@@ -62,7 +63,7 @@ func up(ip netip.Addr, b conn.Bind, mtu int, name, cfg string) (*Net, *device.De
 	if err != nil {
 		return nil, nil, err
 	}
-	dev := device.NewDevice(tun, b, device.NewLogger(device.LogLevelSilent, name))
+	dev := device.NewDevice(flow.Mark(tun), b, device.NewLogger(device.LogLevelSilent, name))
 	if err := dev.IpcSet(cfg); err != nil {
 		dev.Close()
 		return nil, nil, err

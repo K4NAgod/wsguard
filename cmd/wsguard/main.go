@@ -23,6 +23,7 @@ import (
 
 	"github.com/K4NAgod/wsguard/httpbind"
 	"github.com/K4NAgod/wsguard/internal/config"
+	"github.com/K4NAgod/wsguard/internal/flow"
 	"github.com/K4NAgod/wsguard/internal/selfcert"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
@@ -198,7 +199,7 @@ func run(ctx context.Context, cfg *config.Config, opts httpbind.Options, dev tun
 	var wg *device.Device
 	opts.Connected = func(endpoint string, moved bool) { greet(wg, cfg, endpoint, !moved) }
 	bind := httpbind.New(opts)
-	wg = device.NewDevice(dev, bind, logger)
+	wg = device.NewDevice(flow.Mark(dev), bind, logger)
 	defer wg.Close()
 	if err := wg.IpcSet(cfg.UAPI()); err != nil {
 		return err

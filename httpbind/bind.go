@@ -16,8 +16,9 @@
 //
 //   - Send never blocks on the network. Each endpoint has bounded queues that
 //     absorb bursts but drop packets while they stay long, so that TCP inside
-//     the tunnel gets a loss signal instead of ever-growing delay. WireGuard's
-//     handshakes and keepalives have a queue of their own, which goes first.
+//     the tunnel gets a loss signal instead of ever-growing delay. Connections
+//     inside the tunnel take turns, see fairQueue. WireGuard's handshakes and
+//     keepalives have a queue of their own, which goes first.
 //   - A broken connection is not a broken tunnel. The WireGuard session outlives
 //     the HTTP connection; the client redials by itself, and the server learns the
 //     new path through normal WireGuard roaming when the client next sends. A
@@ -267,12 +268,12 @@ func (b *Bind) Send(bufs [][]byte, cep conn.Endpoint) error {
 	for _, p := range bufs {
 		d := copyDatagram(p)
 		d.at = now
-		q := ep.data
-		if isControl(p) {
-			q = ep.control
+		if !isControl(p) {
+			ep.data.push(d, p)
+			continue
 		}
 		select {
-		case q <- d:
+		case ep.control <- d:
 		default:
 			d.free()
 		}
@@ -338,14 +339,16 @@ func (b *Bind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer cancel()
 		for {
-			var d datagram
+			var err error
 			select {
 			case <-ctx.Done():
 				return
-			case d = <-ep.control:
-			case d = <-ep.data:
+			case d := <-ep.control:
+				err = ep.sendQueued(ctx, l, d)
+			case <-ep.data.ready:
+				err = ep.sendQueued(ctx, l)
 			}
-			if ep.sendQueued(ctx, l, d) != nil {
+			if err != nil {
 				return
 			}
 		}
@@ -378,12 +381,12 @@ func (b *Bind) requestHeader() http.Header {
 
 // sendQueues hold what waits to be sent to an endpoint. Only one goroutine sends.
 type sendQueues struct {
-	control, data chan datagram
-	aqm           codel // for data
+	control chan datagram
+	data    *fairQueue
 }
 
 func (b *Bind) newQueues() sendQueues {
-	return sendQueues{control: make(chan datagram, controlQueueLen), data: make(chan datagram, b.opts.QueueLen)}
+	return sendQueues{control: make(chan datagram, controlQueueLen), data: newFairQueue(b.opts.QueueLen)}
 }
 
 // isControl reports whether a message is WireGuard's own: a handshake or a
@@ -395,30 +398,30 @@ func isControl(p []byte) bool {
 	return p[0] >= handshakeInitiation && p[0] <= cookieReply || len(p) == keepaliveSize
 }
 
-// sendQueued sends first and whatever else is already queued, except the data that
-// AQM drops. It does not wait for more, so batching costs no latency.
-func (q *sendQueues) sendQueued(ctx context.Context, l link, first datagram) error {
+// sendQueued sends first, which came from q.control, and whatever else is already
+// queued, except the data that AQM drops. It does not wait for more, so batching
+// costs no latency. To be called without first when q.data is ready.
+func (q *sendQueues) sendQueued(ctx context.Context, l link, first ...datagram) error {
 	batch, size := make([]datagram, 0, sendBatch), 0
-	now := time.Now()
 	add := func(d datagram) {
-		if !isControl(d.bytes()) && q.aqm.drop(now, now.Sub(d.at), len(q.data)) {
-			d.free()
-			return
-		}
 		batch = append(batch, d)
 		size += d.n
 	}
-	add(first)
-	for _, from := range []chan datagram{q.control, q.data} {
-	fill:
-		for len(batch) < sendBatch && size < sendBatchBytes {
-			select {
-			case d := <-from:
-				add(d)
-			default:
-				break fill
-			}
+	for _, d := range first {
+		add(d)
+	}
+	for more := true; more && len(batch) < sendBatch && size < sendBatchBytes; {
+		select {
+		case d := <-q.control:
+			add(d)
+		default:
+			more = false
 		}
+	}
+	// If there is more data than fits, this makes q.data ready again.
+	batch = q.data.pop(batch, size, time.Now())
+	if len(batch) == 0 {
+		return nil
 	}
 	err := l.send(ctx, batch)
 	for _, d := range batch {

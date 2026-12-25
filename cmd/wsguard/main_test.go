@@ -124,12 +124,18 @@ func newServer(t *testing.T) (cert, key, pin, addr string) {
 		}
 	}
 	block, _ := pem.Decode(certPEM)
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for free := false; !free; {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr = l.Addr().String()
+		if pc, err := net.ListenPacket("udp", addr); err == nil { // it can be taken for UDP only
+			free = true
+			pc.Close()
+		}
+		l.Close()
 	}
-	addr = l.Addr().String()
-	l.Close()
 	return cert, key, selfcert.Pin(block.Bytes), addr
 }
 

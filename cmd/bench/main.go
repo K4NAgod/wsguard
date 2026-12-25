@@ -43,6 +43,8 @@ var (
 	rack     = flag.Bool("rack", false, "use gVisor's RACK recovery on the emulated hosts")
 	unsent   = flag.Int("unsent", 32<<10, "emulate the limit for unsent TCP data that Linux has, in bytes; 0 for none")
 	probeLen = flag.Int("probe", 200, "bytes in the packets that measure latency under load, at least 12")
+	streams  = flag.Int("streams", 1, "TCP connections of the emulated bulk transfer")
+	conns    = flag.Int("conns", 0, "short TCP connections to open per second during the bulk transfer")
 	profile  = flag.String("cpuprofile", "", "write a CPU profile to this file")
 	only     = flag.String("only", "", "with -loopback, run just the tests whose name contains this")
 	mtu      = flag.Int("mtu", httpbind.MTU, "MTU inside the tunnel")
@@ -81,6 +83,8 @@ type result struct {
 	idle, load []time.Duration
 	idleSent   int
 	loadSent   int
+	short      []time.Duration // time taken by short connections
+	shortSent  int
 }
 
 func runEmulated() {
@@ -129,7 +133,12 @@ func runEmulated() {
 	fmt.Printf("link: %v Mbit/s, RTT %v, buffer = 1 RTT, %d CPUs\n", *mbps, *rtt, runtime.NumCPU())
 	fmt.Println("tcp = plain TCP on the link, no tunnel")
 	fmt.Println("one-way latency (ms) of a 100 pkt/s UDP stream: p50/p99/max, (lost %)")
-	fmt.Printf("%-6s %-7s %-24s %-28s %s\n", "loss", "via", "goodput Mbit/s (runs)", "latency idle", "latency under load")
+	head := "latency under load"
+	if *conns > 0 {
+		fmt.Printf("short connections: %d/s, each sends 500 bytes and waits for 4000; failed after 5 s\n", *conns)
+		head = fmt.Sprintf("%-28s %s", head, "short connections")
+	}
+	fmt.Printf("%-6s %-7s %-24s %-28s %s\n", "loss", "via", "goodput Mbit/s (runs)", "latency idle", head)
 	for _, loss := range losses {
 		for _, tr := range transports {
 			rs := res[key{tr, loss}]
@@ -144,11 +153,13 @@ func runEmulated() {
 				all.load = append(all.load, r.load...)
 				all.idleSent += r.idleSent
 				all.loadSent += r.loadSent
+				all.short = append(all.short, r.short...)
+				all.shortSent += r.shortSent
 			}
 			slices.Sort(g)
-			fmt.Printf("%-6s %-7s %-24s %-28s %s\n", fmt.Sprintf("%.1f%%", loss*100), tr,
+			fmt.Printf("%-6s %-7s %-24s %-28s %-28s %s\n", fmt.Sprintf("%.1f%%", loss*100), tr,
 				fmt.Sprintf("%5.1f  %.1f", g[len(g)/2], g),
-				latency(all.idle, all.idleSent), latency(all.load, all.loadSent))
+				latency(all.idle, all.idleSent), latency(all.load, all.loadSent), latency(all.short, all.shortSent))
 		}
 	}
 }
@@ -227,8 +238,17 @@ func emulate(transport string, loss float64, seed uint64) (result, error) {
 		defer close(done)
 		r.load, r.loadSent = probe.run(*duration)
 	}()
+	shorts := make(chan struct{})
+	go func() {
+		defer close(shorts)
+		if *conns > 0 {
+			time.Sleep(time.Second)
+			r.short, r.shortSent = shortConns(p, *conns, *duration-time.Second)
+		}
+	}()
 	r.goodput, err = tunnelBulk(p)
 	<-done
+	<-shorts
 	return r, err
 }
 
@@ -243,47 +263,112 @@ func tunnelBulk(p *wgtest.Pair) (float64, error) {
 	return bulk(dial, l, *duration)
 }
 
-// bulk sends one TCP stream to l for d and returns the receiver's rate in
+// bulk sends TCP streams to l for d and returns the receiver's total rate in
 // Mbit/s, not counting the first second.
 func bulk(dial func(context.Context, string, string) (net.Conn, error), l net.Listener, d time.Duration) (float64, error) {
 	defer l.Close()
 	var n atomic.Int64
 	go func() {
-		c, err := l.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		buf := make([]byte, 256<<10)
 		for {
-			k, err := c.Read(buf)
-			n.Add(int64(k))
+			c, err := l.Accept()
 			if err != nil {
 				return
 			}
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 256<<10)
+				for {
+					k, err := c.Read(buf)
+					n.Add(int64(k))
+					if err != nil {
+						return
+					}
+				}
+			}()
 		}
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	c, err := dial(ctx, "tcp", l.Addr().String())
-	if err != nil {
-		return 0, err
-	}
-	go func() {
-		buf := make([]byte, 64<<10)
-		for {
-			if _, err := c.Write(buf); err != nil {
-				return
-			}
+	for range *streams {
+		c, err := dial(ctx, "tcp", l.Addr().String())
+		if err != nil {
+			return 0, err
 		}
-	}()
+		defer c.Close()
+		defer c.SetDeadline(time.Now())
+		go func() {
+			buf := make([]byte, 64<<10)
+			for {
+				if _, err := c.Write(buf); err != nil {
+					return
+				}
+			}
+		}()
+	}
 	time.Sleep(time.Second)
 	n0, t0 := n.Load(), time.Now()
 	time.Sleep(d - time.Second)
-	rate := float64(n.Load()-n0) * 8 / 1e6 / time.Since(t0).Seconds()
-	c.SetDeadline(time.Now())
-	c.Close()
-	return rate, nil
+	return float64(n.Load()-n0) * 8 / 1e6 / time.Since(t0).Seconds(), nil
+}
+
+// shortConns opens connections at a steady rate for d, and returns how long each
+// took that succeeded, and how many there were.
+func shortConns(p *wgtest.Pair, rate int, d time.Duration) (took []time.Duration, sent int) {
+	const request, response, timeout = 500, 4000, 5 * time.Second
+	addr := netip.AddrPortFrom(wgtest.ServerIP, 5003)
+	l, err := p.Server.ListenTCP(addr)
+	if err != nil {
+		return nil, 0
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(timeout))
+				if _, err := io.CopyN(io.Discard, c, request); err == nil {
+					c.Write(make([]byte, response))
+				}
+			}()
+		}
+	}()
+	one := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		deadline, _ := ctx.Deadline()
+		c, err := p.Client.DialTCP(ctx, addr)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		c.SetDeadline(deadline)
+		if _, err := c.Write(make([]byte, request)); err != nil {
+			return err
+		}
+		_, err = io.CopyN(io.Discard, c, response)
+		return err
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	t := time.NewTicker(time.Second / time.Duration(rate))
+	defer t.Stop()
+	for start := time.Now(); time.Since(start) < d; sent++ {
+		<-t.C
+		wg.Go(func() {
+			begin := time.Now()
+			if one() == nil {
+				mu.Lock()
+				defer mu.Unlock()
+				took = append(took, time.Since(begin))
+			}
+		})
+	}
+	wg.Wait()
+	return took, sent
 }
 
 // probe sends small timestamped datagrams through the tunnel. Sender and

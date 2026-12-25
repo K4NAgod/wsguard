@@ -79,7 +79,7 @@ func (e *endpoint) runSession(b *Bind, g *generation, l link, pending *attempt) 
 		b.opts.Connected(e.name, false)
 	}
 	for {
-		var d datagram
+		var err error
 		select {
 		case <-cur.ctx.Done():
 			return h3Down
@@ -90,11 +90,12 @@ func (e *endpoint) runSession(b *Bind, g *generation, l link, pending *attempt) 
 			if b.opts.Connected != nil {
 				b.opts.Connected(e.name, true)
 			}
-			continue
-		case d = <-e.control:
-		case d = <-e.data:
+		case d := <-e.control:
+			err = e.sendQueued(cur.ctx, cur, d)
+		case <-e.data.ready:
+			err = e.sendQueued(cur.ctx, cur)
 		}
-		if err := e.sendQueued(cur.ctx, cur, d); err != nil {
+		if err != nil {
 			return h3Down
 		}
 	}
@@ -123,8 +124,8 @@ func (e *endpoint) discard(ctx context.Context, wait time.Duration) {
 			return
 		case d := <-e.control:
 			d.free()
-		case d := <-e.data:
-			d.free()
+		case <-e.data.ready:
+			e.data.clear()
 		}
 	}
 }

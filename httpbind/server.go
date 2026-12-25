@@ -89,9 +89,10 @@ func newServer(ctx context.Context, h http.Handler) *http.Server {
 		ReadHeaderTimeout: 10 * time.Second,
 		// Close does not end upgraded HTTP/1.1 connections; their context does.
 		BaseContext: func(net.Listener) context.Context { return ctx },
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context { limitUnsent(c); return ctx },
 	}
 }
 
 func newHTTP2() *http2.Server {
-	return &http2.Server{MaxUploadBufferPerConnection: 4 << 20, MaxUploadBufferPerStream: 4 << 20}
+	return &http2.Server{MaxUploadBufferPerConnection: h2ReceiveWindow, MaxUploadBufferPerStream: h2ReceiveWindow}
 }

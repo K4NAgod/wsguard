@@ -2,10 +2,12 @@ package httpbind
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -25,18 +27,30 @@ const pingInterval = 25 * time.Second
 
 func init() { xconnect.Restore() }
 
-// wsLink carries one datagram per binary WebSocket message.
+// batchProtocol is the WebSocket subprotocol in which a message carries one or more
+// datagrams, each after its length in two bytes, big endian. That saves much of the
+// work per message. A peer that does not know it gets one datagram per message.
+const batchProtocol = "batch"
+
+// wsLink carries datagrams in binary WebSocket messages.
 type wsLink struct {
 	ws     *websocket.Conn
 	conn   *corkedConn // below ws
 	m      mode
 	cancel context.CancelFunc // stops the pinger
+
+	batched bool         // speaks batchProtocol
+	out     []byte       // used by send only
+	in      bytes.Buffer // used by recv only: rest of the last message
 }
 
 func newWSLink(ws *websocket.Conn, conn *corkedConn, m mode, ping bool) *wsLink {
 	ws.SetReadLimit(maxDatagram)
 	ctx, cancel := context.WithCancel(context.Background())
-	l := &wsLink{ws: ws, conn: conn, m: m, cancel: cancel}
+	l := &wsLink{ws: ws, conn: conn, m: m, cancel: cancel, batched: ws.Subprotocol() == batchProtocol}
+	if l.batched {
+		ws.SetReadLimit(maxBatch)
+	}
 	if ping {
 		go l.ping(ctx)
 	}
@@ -55,6 +69,19 @@ func (l *wsLink) send(ctx context.Context, batch []datagram) error {
 	if len(batch) > 1 {
 		l.conn.cork()
 	}
+	if l.batched {
+		l.out = l.out[:0]
+		for _, d := range batch {
+			l.out = binary.BigEndian.AppendUint16(l.out, uint16(d.n))
+			l.out = append(l.out, d.bytes()...)
+		}
+		if len(batch) > 0 {
+			if err := l.ws.Write(ctx, websocket.MessageBinary, l.out); err != nil {
+				return err
+			}
+		}
+		return l.conn.uncork()
+	}
 	for _, d := range batch {
 		if err := l.ws.Write(ctx, websocket.MessageBinary, d.bytes()); err != nil {
 			return err
@@ -63,26 +90,38 @@ func (l *wsLink) send(ctx context.Context, batch []datagram) error {
 	return l.conn.uncork()
 }
 
-func (l *wsLink) recv(ctx context.Context, p []byte) (int, error) {
+func (l *wsLink) recv(ctx context.Context) (datagram, error) {
 	for {
+		for l.in.Len() > 0 {
+			n := l.in.Len()
+			if l.batched {
+				if n < 2 {
+					return datagram{}, errMalformedBatch
+				}
+				n = int(binary.BigEndian.Uint16(l.in.Next(2)))
+			}
+			if n > l.in.Len() {
+				return datagram{}, errMalformedBatch
+			}
+			if n > 0 {
+				return copyDatagram(l.in.Next(n)), nil
+			}
+		}
 		typ, r, err := l.ws.Reader(ctx)
 		if err != nil {
-			return 0, err
+			return datagram{}, err
 		}
-		n, err := io.ReadFull(r, p)
-		if err == nil { // p is full; the message must end here
-			_, err = io.Copy(io.Discard, r)
-		} else if err == io.EOF || err == io.ErrUnexpectedEOF {
-			err = nil
+		l.in.Reset()
+		if _, err := l.in.ReadFrom(r); err != nil {
+			return datagram{}, err
 		}
-		if err != nil {
-			return 0, err
-		}
-		if typ == websocket.MessageBinary && n > 0 {
-			return n, nil
+		if typ != websocket.MessageBinary {
+			l.in.Reset()
 		}
 	}
 }
+
+var errMalformedBatch = errors.New("httpbind: malformed batch")
 
 // ping detects dead paths and keeps idle connections open through proxies.
 func (l *wsLink) ping(ctx context.Context) {
@@ -132,8 +171,9 @@ func (b *Bind) dialH1(ctx context.Context, u *url.URL) (link, error) {
 	}
 	c := &corkedConn{}
 	ws, _, err := websocket.Dial(ctx, "wss://"+u.Host+u.RequestURI(), &websocket.DialOptions{
-		HTTPClient: &http.Client{Transport: corkedTransport{tr, c}},
-		HTTPHeader: b.requestHeader(),
+		HTTPClient:   &http.Client{Transport: corkedTransport{tr, c}},
+		HTTPHeader:   b.requestHeader(),
+		Subprotocols: []string{batchProtocol},
 	})
 	if err != nil {
 		return nil, err
@@ -143,7 +183,7 @@ func (b *Bind) dialH1(ctx context.Context, u *url.URL) (link, error) {
 
 func acceptH1(w http.ResponseWriter, r *http.Request) (link, error) {
 	h := &corkedHijacker{ResponseWriter: w}
-	ws, err := websocket.Accept(h, r, nil)
+	ws, err := websocket.Accept(h, r, &websocket.AcceptOptions{Subprotocols: []string{batchProtocol}})
 	if err != nil {
 		return nil, err
 	}
@@ -195,8 +235,9 @@ func (b *Bind) dialH2(ctx context.Context, u *url.URL) (link, error) {
 	hu.Scheme = "https"
 	c := &corkedConn{}
 	ws, _, err := websocket.Dial(ctx, hu.String(), &websocket.DialOptions{
-		HTTPClient: &http.Client{Transport: corkedTransport{h2Upgrader{b}, c}},
-		HTTPHeader: b.requestHeader(),
+		HTTPClient:   &http.Client{Transport: corkedTransport{h2Upgrader{b}, c}},
+		HTTPHeader:   b.requestHeader(),
+		Subprotocols: []string{batchProtocol},
 	})
 	if err != nil {
 		return nil, err
@@ -253,7 +294,7 @@ func acceptH2(w http.ResponseWriter, r *http.Request) (link, error) {
 	}
 	r.ProtoMajor, r.ProtoMinor = 1, 1
 	h := &h2Hijacker{ResponseWriter: w, body: r.Body}
-	ws, err := websocket.Accept(h, r, nil)
+	ws, err := websocket.Accept(h, r, &websocket.AcceptOptions{Subprotocols: []string{batchProtocol}})
 	if err != nil {
 		return nil, err
 	}

@@ -45,7 +45,6 @@ func (e *endpoint) runClient(b *Bind, g *generation) {
 		h3Down  bool        // the last h3 attempt failed; do not wait for the next
 		backoff time.Duration
 		retryAt time.Time
-		aqm     codel
 	)
 	for {
 		var d datagram
@@ -57,7 +56,8 @@ func (e *endpoint) runClient(b *Bind, g *generation) {
 			time.AfterFunc(retireDelay, cur.cancel)
 			cur, upgrade, h3Down = e.start(g, l), nil, false
 			continue
-		case d = <-e.sendq:
+		case d = <-e.control:
+		case d = <-e.data:
 		}
 
 		if cur == nil || cur.ctx.Err() != nil {
@@ -86,7 +86,7 @@ func (e *endpoint) runClient(b *Bind, g *generation) {
 				}
 			}
 		}
-		if err := e.sendQueued(cur.ctx, cur, d, &aqm); err != nil {
+		if err := e.sendQueued(cur.ctx, cur, d); err != nil {
 			cur.cancel()
 		}
 	}

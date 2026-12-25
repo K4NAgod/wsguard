@@ -31,6 +31,7 @@ type Config struct {
 	Buffer time.Duration // bottleneck buffer, as queueing time; tail drop beyond it
 	Seed   uint64
 	RACK   bool // use gVisor's RACK loss detection instead of classic SACK recovery
+	Unsent int  // if positive, limits unsent data like Linux's TCP_NOTSENT_LOWAT
 }
 
 // Host is an IPv4 host with its own TCP/IP stack.
@@ -38,6 +39,7 @@ type Host struct {
 	IP    netip.Addr
 	Stack *stack.Stack
 	ep    *channel.Endpoint
+	sent  *sentTracker // nil without a limit
 }
 
 // NewPair returns two hosts joined by a link that runs until ctx is done.
@@ -50,8 +52,11 @@ func NewPair(ctx context.Context, a, b netip.Addr, c Config) (*Host, *Host, erro
 	if err != nil {
 		return nil, nil, err
 	}
-	go pipe(ctx, ha.ep, hb.ep, c, rand.New(rand.NewPCG(c.Seed, 1)))
-	go pipe(ctx, hb.ep, ha.ep, c, rand.New(rand.NewPCG(c.Seed, 2)))
+	if c.Unsent > 0 {
+		ha.sent, hb.sent = newSentTracker(c.Unsent), newSentTracker(c.Unsent)
+	}
+	go pipe(ctx, ha, hb.ep, c, rand.New(rand.NewPCG(c.Seed, 1)))
+	go pipe(ctx, hb, ha.ep, c, rand.New(rand.NewPCG(c.Seed, 2)))
 	return ha, hb, nil
 }
 
@@ -92,11 +97,19 @@ func (h *Host) DialContext(ctx context.Context, _, addr string) (net.Conn, error
 	if err != nil {
 		return nil, err
 	}
-	return gonet.DialContextTCP(ctx, h.Stack, full(ap), ipv4.ProtocolNumber)
+	nc, err := gonet.DialContextTCP(ctx, h.Stack, full(ap), ipv4.ProtocolNumber)
+	if err != nil {
+		return nil, err
+	}
+	return h.sent.wrap(nc), nil
 }
 
 func (h *Host) ListenTCP(port uint16) (net.Listener, error) {
-	return gonet.ListenTCP(h.Stack, full(netip.AddrPortFrom(h.IP, port)), ipv4.ProtocolNumber)
+	l, err := gonet.ListenTCP(h.Stack, full(netip.AddrPortFrom(h.IP, port)), ipv4.ProtocolNumber)
+	if err != nil {
+		return nil, err
+	}
+	return listener{l, h.sent}, nil
 }
 
 // ListenUDP opens a UDP socket with a 1 MiB receive buffer; gVisor's 32 KiB
@@ -115,7 +128,7 @@ type packet struct {
 	at   time.Time
 }
 
-func pipe(ctx context.Context, from, to *channel.Endpoint, c Config, rng *rand.Rand) {
+func pipe(ctx context.Context, from *Host, to *channel.Endpoint, c Config, rng *rand.Rand) {
 	q := make(chan packet, 1<<14)
 	defer close(q)
 	go func() {
@@ -129,7 +142,7 @@ func pipe(ctx context.Context, from, to *channel.Endpoint, c Config, rng *rand.R
 
 	var free time.Time // when the bottleneck finishes its current backlog
 	for {
-		pkt := from.ReadContext(ctx)
+		pkt := from.ep.ReadContext(ctx)
 		if pkt == nil {
 			return
 		}
@@ -137,6 +150,7 @@ func pipe(ctx context.Context, from, to *channel.Endpoint, c Config, rng *rand.R
 		pkt.DecRef()
 		data := append([]byte(nil), v.AsSlice()...)
 		v.Release()
+		from.sent.observe(data)
 
 		now := time.Now()
 		if free.Before(now) {

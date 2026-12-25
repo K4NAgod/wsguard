@@ -41,6 +41,8 @@ var (
 	parallel = flag.Int("parallel", 6, "emulated runs at once")
 	duration = flag.Duration("t", 8*time.Second, "bulk transfer time")
 	rack     = flag.Bool("rack", false, "use gVisor's RACK recovery on the emulated hosts")
+	unsent   = flag.Int("unsent", 32<<10, "emulate the limit for unsent TCP data that Linux has, in bytes; 0 for none")
+	probeLen = flag.Int("probe", 200, "bytes in the packets that measure latency under load, at least 12")
 	profile  = flag.String("cpuprofile", "", "write a CPU profile to this file")
 	only     = flag.String("only", "", "with -loopback, run just the tests whose name contains this")
 	mtu      = flag.Int("mtu", httpbind.MTU, "MTU inside the tunnel")
@@ -164,7 +166,7 @@ func emulate(transport string, loss float64, seed uint64) (result, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	server, client, err := netem.NewPair(ctx, underServer, underClient, netem.Config{
-		Mbps: *mbps, Delay: *rtt / 2, Loss: loss, Buffer: *rtt, Seed: seed, RACK: *rack,
+		Mbps: *mbps, Delay: *rtt / 2, Loss: loss, Buffer: *rtt, Seed: seed, RACK: *rack, Unsent: *unsent,
 	})
 	if err != nil {
 		return result{}, err
@@ -326,7 +328,7 @@ func (p *probe) run(d time.Duration) ([]time.Duration, int) {
 	p.mu.Lock()
 	p.round++
 	p.got = nil
-	msg := make([]byte, 200)
+	msg := make([]byte, *probeLen)
 	binary.BigEndian.PutUint32(msg, p.round)
 	p.mu.Unlock()
 

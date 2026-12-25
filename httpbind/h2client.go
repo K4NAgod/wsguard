@@ -48,7 +48,7 @@ type h2Stream struct {
 
 const (
 	h2StreamID      = 1
-	h2ReceiveWindow = 4 << 20
+	h2ReceiveWindow = 16 << 20 // allows 500 Mbit/s at 200 ms round trip
 	h2DefaultWindow = 65535
 	h2FrameSize     = 16 << 10
 	h2MaxHeaderList = 1 << 20

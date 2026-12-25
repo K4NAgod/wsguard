@@ -98,13 +98,16 @@ func (l *wtLink) send(_ context.Context, batch []datagram) error {
 	return nil
 }
 
-func (l *wtLink) recv(ctx context.Context, p []byte) (int, error) {
+func (l *wtLink) recv(ctx context.Context) (datagram, error) {
 	// A datagram read is canceled by either context.
 	rctx, cancel := context.WithCancel(l.ctx)
 	defer cancel()
 	defer context.AfterFunc(ctx, cancel)()
-	d, err := l.str.ReceiveDatagram(rctx)
-	return copy(p, d), err
+	p, err := l.str.ReceiveDatagram(rctx)
+	if err != nil {
+		return datagram{}, err
+	}
+	return copyDatagram(p), nil
 }
 
 func (b *Bind) dialH3(ctx context.Context, u *url.URL) (_ link, err error) {

@@ -14,9 +14,10 @@
 //
 // Three properties shape the code:
 //
-//   - Send never blocks on the network. Each endpoint has a bounded queue that
-//     absorbs bursts but drops packets while it stays long, so that TCP inside
-//     the tunnel gets a loss signal instead of ever-growing delay.
+//   - Send never blocks on the network. Each endpoint has bounded queues that
+//     absorb bursts but drop packets while they stay long, so that TCP inside
+//     the tunnel gets a loss signal instead of ever-growing delay. WireGuard's
+//     handshakes and keepalives have a queue of their own, which goes first.
 //   - A broken connection is not a broken tunnel. The WireGuard session outlives
 //     the HTTP connection; the client redials when it next has something to send,
 //     and the server learns the new path through normal WireGuard roaming.
@@ -42,11 +43,19 @@ const (
 	maxDatagram   = 65535
 	smallDatagram = 2048 // holds a WireGuard packet at any usual MTU
 	batchSize     = 128
-	sendBatch     = 32 // most queued datagrams handed to a link at once
-	writeTimeout  = 10 * time.Second
-	dialTimeout   = 10 * time.Second
-	minBackoff    = 250 * time.Millisecond
-	maxBackoff    = 15 * time.Second
+
+	// A batch of queued datagrams that is handed to a link at once ends when it
+	// has this many, or when another full one might not fit in a TLS record.
+	sendBatch      = 128
+	sendBatchBytes = 15 << 10
+	maxBatch       = sendBatchBytes + maxDatagram + 2*sendBatch // with the length of each
+
+	controlQueueLen = 64
+
+	writeTimeout = 10 * time.Second
+	dialTimeout  = 10 * time.Second
+	minBackoff   = 250 * time.Millisecond
+	maxBackoff   = 15 * time.Second
 
 	// retireDelay is how long a replaced connection keeps receiving. The server
 	// moves to the new one when the client next sends, which WireGuard's passive
@@ -134,8 +143,7 @@ type link interface {
 	mode() mode
 	// send sends datagrams in order. It may block. Any error means the link is dead.
 	send(ctx context.Context, batch []datagram) error
-	// recv reads one datagram into p, which holds maxDatagram bytes.
-	recv(ctx context.Context, p []byte) (int, error)
+	recv(ctx context.Context) (datagram, error)
 	close()
 }
 
@@ -164,6 +172,14 @@ func New(opts Options) *Bind {
 	}
 	if opts.DialTCP == nil {
 		opts.DialTCP = new(net.Dialer).DialContext
+	}
+	dial := opts.DialTCP
+	opts.DialTCP = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if err == nil {
+			limitUnsent(c)
+		}
+		return c, err
 	}
 	if opts.Resolve == nil {
 		opts.Resolve = func(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -222,7 +238,7 @@ func (b *Bind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	if u.Path == "" {
 		u.Path = "/"
 	}
-	return &endpoint{name: s, url: u, mode: m, sendq: make(chan datagram, b.opts.QueueLen)}, nil
+	return &endpoint{name: s, url: u, mode: m, sendQueues: b.newQueues()}, nil
 }
 
 // Send implements conn.Bind. It copies and queues, dropping when the queue is full.
@@ -244,8 +260,12 @@ func (b *Bind) Send(bufs [][]byte, cep conn.Endpoint) error {
 	for _, p := range bufs {
 		d := copyDatagram(p)
 		d.at = now
+		q := ep.data
+		if isControl(p) {
+			q = ep.control
+		}
 		select {
-		case ep.sendq <- d:
+		case q <- d:
 		default:
 			d.free()
 		}
@@ -257,7 +277,7 @@ func (g *generation) receive(packets [][]byte, sizes []int, eps []conn.Endpoint)
 	take := func(i int, d datagram) {
 		sizes[i] = copy(packets[i], (*d.buf)[:d.n])
 		eps[i] = d.ep
-		bufPool.Put(d.buf)
+		d.free()
 	}
 	select {
 	case <-g.ctx.Done():
@@ -302,23 +322,24 @@ func (b *Bind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer context.AfterFunc(r.Context(), cancel)()
 	addr, _ := netip.ParseAddrPort(r.RemoteAddr)
 	ep := &endpoint{
-		addr:  addr,
-		mode:  l.mode(),
-		sendq: make(chan datagram, b.opts.QueueLen),
-		ctx:   ctx,
+		addr:       addr,
+		mode:       l.mode(),
+		sendQueues: b.newQueues(),
+		ctx:        ctx,
 	}
 	b.opts.Logf("%s: connected via %s", logAddr(r), l.mode())
 	go func() {
 		defer cancel()
-		var aqm codel
 		for {
+			var d datagram
 			select {
 			case <-ctx.Done():
 				return
-			case d := <-ep.sendq:
-				if ep.sendQueued(ctx, l, d, &aqm) != nil {
-					return
-				}
+			case d = <-ep.control:
+			case d = <-ep.data:
+			}
+			if ep.sendQueued(ctx, l, d) != nil {
+				return
 			}
 		}
 	}()
@@ -348,26 +369,48 @@ func (b *Bind) requestHeader() http.Header {
 	return h
 }
 
-// sendQueued sends first and whatever else is already queued, except what aqm
-// drops. It does not wait for more, so batching costs no latency.
-func (e *endpoint) sendQueued(ctx context.Context, l link, first datagram, aqm *codel) error {
-	batch := make([]datagram, 0, sendBatch)
+// sendQueues hold what waits to be sent to an endpoint. Only one goroutine sends.
+type sendQueues struct {
+	control, data chan datagram
+	aqm           codel // for data
+}
+
+func (b *Bind) newQueues() sendQueues {
+	return sendQueues{control: make(chan datagram, controlQueueLen), data: make(chan datagram, b.opts.QueueLen)}
+}
+
+// isControl reports whether a message is WireGuard's own: a handshake or a
+// keepalive. These go first, so that a long queue does not end the session. Small
+// data packets must not: they would overtake others of the same connection inside
+// the tunnel, and with traffic both ways that can stall its TCP (seen with gVisor).
+func isControl(p []byte) bool {
+	const handshakeInitiation, cookieReply, keepaliveSize = 1, 3, 32
+	return p[0] >= handshakeInitiation && p[0] <= cookieReply || len(p) == keepaliveSize
+}
+
+// sendQueued sends first and whatever else is already queued, except the data that
+// AQM drops. It does not wait for more, so batching costs no latency.
+func (q *sendQueues) sendQueued(ctx context.Context, l link, first datagram) error {
+	batch, size := make([]datagram, 0, sendBatch), 0
 	now := time.Now()
 	add := func(d datagram) {
-		if aqm.drop(now, now.Sub(d.at), len(e.sendq)) {
+		if !isControl(d.bytes()) && q.aqm.drop(now, now.Sub(d.at), len(q.data)) {
 			d.free()
-		} else {
-			batch = append(batch, d)
+			return
 		}
+		batch = append(batch, d)
+		size += d.n
 	}
 	add(first)
-fill:
-	for len(batch) < sendBatch {
-		select {
-		case d := <-e.sendq:
-			add(d)
-		default:
-			break fill
+	for _, from := range []chan datagram{q.control, q.data} {
+	fill:
+		for len(batch) < sendBatch && size < sendBatchBytes {
+			select {
+			case d := <-from:
+				add(d)
+			default:
+				break fill
+			}
 		}
 	}
 	err := l.send(ctx, batch)
@@ -383,16 +426,15 @@ fill:
 func readLoop(ctx context.Context, l link, g *generation, ep *endpoint) {
 	defer l.close()
 	for {
-		buf := bufPool.Get().(*[]byte)
-		n, err := l.recv(ctx, *buf)
+		d, err := l.recv(ctx)
 		if err != nil {
-			bufPool.Put(buf)
 			return
 		}
+		d.ep = ep
 		select {
-		case g.recv <- datagram{buf: buf, n: n, ep: ep}:
+		case g.recv <- d:
 		case <-ctx.Done():
-			bufPool.Put(buf)
+			d.free()
 			return
 		}
 	}
@@ -401,12 +443,12 @@ func readLoop(ctx context.Context, l link, g *generation, ep *endpoint) {
 // endpoint is a peer's address: a URL to dial (client side) or an accepted
 // connection (server side, url == nil).
 type endpoint struct {
-	name  string // as configured
-	url   *url.URL
-	addr  netip.AddrPort
-	mode  mode
-	sendq chan datagram
-	ctx   context.Context // server side: done when the connection is gone
+	name string // as configured
+	url  *url.URL
+	addr netip.AddrPort
+	mode mode
+	sendQueues
+	ctx context.Context // server side: done when the connection is gone
 
 	mu  sync.Mutex
 	gen *generation // client side: generation whose runClient is active

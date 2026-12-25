@@ -1,3 +1,8 @@
+> [!WARNING]
+> 本项目仅为技术概念验证，仅供学习和研究。请勿将其用于任何违反您所在国家或地区法律法规的行为，使用者须自行承担由此产生的一切责任。
+>
+> This project is a technical proof of concept, intended for study and research only. Do not use it for any activity that violates the laws or regulations of the country or region where you live. You are solely responsible for how you use it.
+
 # wsguard
 
 让 WireGuard 走 HTTPS 端口，支持两种模式：

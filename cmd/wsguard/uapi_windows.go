@@ -5,9 +5,9 @@ import (
 	"golang.zx2c4.com/wireguard/ipc"
 )
 
-// serveUAPI lets the GUI read the state of the tunnel, by the interface that
-// WireGuard has for this. Only administrators can open it, and only a service can
-// offer it.
+// serveUAPI lets other programs, such as a GUI, read the state of the tunnel, by the
+// interface that WireGuard has for this. Only administrators can open it, and only a
+// service can offer it.
 func serveUAPI(name string, wg *device.Device, logger *device.Logger) (stop func()) {
 	l, err := ipc.UAPIListen(name)
 	if err != nil {

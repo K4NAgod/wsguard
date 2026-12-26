@@ -192,6 +192,11 @@ function Build-Wsguard([string]$Go, $Source) {
     try {
         & $Go build -trimpath "-ldflags=-s -w -X main.version=$version" -o $exe ./cmd/wsguard
         if ($LASTEXITCODE) { throw '编译失败。' }
+        # 图形界面要控制系统服务，所以只随管理员安装。
+        if ($admin -and (Test-Path cmd\wsguard-gui)) {
+            & $Go build -trimpath '-ldflags=-s -w -H=windowsgui' -o (Join-Path $tmp 'wsguard-gui.exe') ./cmd/wsguard-gui
+            if ($LASTEXITCODE) { throw '编译图形界面失败。' }
+        }
     } finally { Pop-Location }
     $exe
 }
@@ -230,11 +235,30 @@ function Get-CurrentVersion {
 function Get-VersionText { $v = Get-CurrentVersion; if ($v) { $v } else { '未知（旧版）' } }
 
 # 程序退出后，文件可能还会被占用片刻。
-function Copy-Program([string]$From) {
+function Copy-Program([string]$From, [string]$To = $target) {
     foreach ($i in 1..20) {
-        try { Copy-Item -LiteralPath $From $target -Force; return } catch { $e = $_; Start-Sleep -Milliseconds 500 }
+        try { Copy-Item -LiteralPath $From $To -Force; return } catch { $e = $_; Start-Sleep -Milliseconds 500 }
     }
-    throw "无法替换 $target，请先停止手动运行的 wsguard。$e"
+    throw "无法替换 $To，请先停止手动运行的 wsguard。$e"
+}
+
+# 返回图形界面原来是否开着。关掉它不影响隧道。
+function Stop-Gui {
+    $p = @(Get-Process wsguard-gui -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $gui })
+    if ($p) { $p | Stop-Process -Force; $p | Wait-Process -Timeout 10 }
+    [bool]$p
+}
+
+function Install-Gui {
+    $new = Join-Path $tmp 'wsguard-gui.exe'
+    if (-not (Test-Path -LiteralPath $new)) { return }
+    $open = Stop-Gui
+    Copy-Program $new $gui
+    $s = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+    $s.TargetPath = $gui
+    $s.Save()
+    if ($open) { Start-Process $gui }
+    Write-Host '图形界面已安装，可从开始菜单打开 wsguard。'
 }
 
 # 把本脚本存在程序旁边，并记住配置目录。.cmd 只含 ASCII，避免代码页问题；
@@ -313,6 +337,7 @@ function Install-Program {
             }
         }
         Save-Manager (Join-Path $source.Dir 'install.ps1')
+        Install-Gui
     } finally {
         foreach ($n in $oldEnv.Keys) { [Environment]::SetEnvironmentVariable($n, $oldEnv[$n]) }
         $oldEnv.Clear()
@@ -458,7 +483,11 @@ function Uninstall-Program {
     }
 
     if (Get-ServiceState) { Unregister-Tunnel }
-    foreach ($n in 'wsguard.exe', 'wintun.dll', 'wsguard.log', 'wsguard.log.1', 'wsguard-manage.cfg', 'wsguard-manage.ps1', 'wsguard-manage.cmd') {
+    if (Test-Path -LiteralPath $gui) {
+        $null = Stop-Gui
+        if (Test-Path -LiteralPath $shortcut) { Remove-Item -LiteralPath $shortcut }
+    }
+    foreach ($n in 'wsguard-gui.exe', 'wsguard.exe', 'wintun.dll', 'wsguard.log', 'wsguard.log.1', 'wsguard-manage.cfg', 'wsguard-manage.ps1', 'wsguard-manage.cmd') {
         $f = Join-Path $Dir $n
         foreach ($i in 1..20) {
             if (-not (Test-Path -LiteralPath $f)) { break }
@@ -535,6 +564,8 @@ function Set-Locations([string]$Program, [string]$Config) {
     $script:manager = Join-Path $Dir 'wsguard-manage.ps1'
     $script:launcher = Join-Path $Dir 'wsguard-manage.cmd'
     $script:logFile = Join-Path $Dir 'wsguard.log'
+    $script:gui = Join-Path $Dir 'wsguard-gui.exe'
+    $script:shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'wsguard.lnk'
 }
 
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw '这个脚本用于 Windows，Linux 请用 install.sh。' }

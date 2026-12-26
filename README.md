@@ -60,6 +60,17 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 | `start` `stop` `restart` `status` | 控制服务，查看状态和日志 |
 | `uninstall` | 停止并删除服务和程序，并询问是否删除配置和密钥 |
 
+### Windows 图形界面
+
+以管理员身份安装时，脚本会一并编译和安装图形界面，在开始菜单中打开 `wsguard` 即可。用法和 WireGuard 官方客户端相近：从文件导入、新建、编辑和删除隧道，激活和停用，查看最近握手、流量和日志。关闭窗口后，它留在通知区域。
+
+- 隧道仍由 `wsguard.exe` 作为系统服务运行，和脚本注册的是同一个服务、同一个配置目录，所以两种方式可以混用。退出图形界面不影响隧道。
+- 激活的隧道会开机自动启动，停用时会删除服务。同一时间只能激活一条，激活另一条时会自动切换。
+- 控制服务和读取密钥需要管理员权限，所以打开时会弹出确认。程序目录能被普通用户改写时，它会拒绝激活。
+- 手动编译：`go build -ldflags "-H windowsgui -s -w" ./cmd/wsguard-gui`，和 `wsguard.exe`、`wintun.dll` 放在同一个目录。
+
+### 选项和说明
+
 | install.sh | install.ps1 | 选项 |
 |---|---|---|
 | `--dir 目录` | `-Dir 目录` | 安装目录，默认 `/usr/local/bin` 或 `Program Files\wsguard` |

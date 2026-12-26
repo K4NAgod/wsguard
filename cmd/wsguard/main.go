@@ -273,6 +273,9 @@ func run(ctx context.Context, cfg *config.Config, opts httpbind.Options, dev tun
 	if err := wg.Up(); err != nil {
 		return err
 	}
+	if name, err := dev.Name(); err == nil {
+		defer serveUAPI(name, wg, logger)()
+	}
 	if err := ready(); err != nil {
 		return err
 	}

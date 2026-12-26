@@ -98,13 +98,19 @@ func TestServeProxiedStopsUpgradedConnections(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- httpbind.ServeProxied(ctx, ln, b) }()
 
-	c, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
+	// One connection is in use, the other has not sent anything yet.
+	for _, message := range []string{"\x82\x81\x00\x00\x00\x00x", ""} {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		fmt.Fprint(c, "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
+			"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nX-Forwarded-For: 198.51.100.7, 203.0.113.9\r\n\r\n"+message)
+		if _, err := c.Read(make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	defer c.Close()
-	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
-		"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nX-Forwarded-For: 198.51.100.7, 203.0.113.9\r\n\r\n")
 	log.wait("203.0.113.9: connected", 2*time.Second)
 	cancel()
 	log.wait("203.0.113.9: disconnected", 2*time.Second)

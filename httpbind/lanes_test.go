@@ -189,23 +189,23 @@ func TestOneConnectionByDefault(t *testing.T) {
 
 	e, conns = setupLanes(t, "https", 3)
 	echo(t, e.dial(t), 16)
-	e.log.wait("using one connection", time.Second)
+	e.log.wait("ignoring Connections", time.Second)
 }
 
 func setupLanes(t *testing.T, scheme string, lanes int) (*env, *countedConns) {
+	conns := &countedConns{}
+	return setupDial(t, scheme, httpbind.Options{Connections: lanes, DialTCP: conns.dial}), conns
+}
+
+// setupDial makes a tunnel whose client uses o.
+func setupDial(t *testing.T, scheme string, o httpbind.Options) *env {
 	srvTLS, cliTLS, err := selfcert.ForTest("127.0.0.1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	conns := &countedConns{}
 	e := &env{log: &eventLog{t: t}, srv: newServer(t, srvTLS, httpbind.Options{Token: "secret"})}
-	e.Pair, err = wgtest.NewPair(e.srv.bind, httpbind.New(httpbind.Options{
-		Token:       "secret",
-		TLSConfig:   cliTLS,
-		Connections: lanes,
-		Logf:        e.log.Logf,
-		DialTCP:     conns.dial,
-	}), fmt.Sprintf("%s://127.0.0.1:%d/", scheme, e.srv.port), httpbind.MTU)
+	o.Token, o.TLSConfig, o.Logf = "secret", cliTLS, e.log.Logf
+	e.Pair, err = wgtest.NewPair(e.srv.bind, httpbind.New(o), fmt.Sprintf("%s://127.0.0.1:%d/", scheme, e.srv.port), httpbind.MTU)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,5 +223,5 @@ func setupLanes(t *testing.T, scheme string, lanes int) (*env, *countedConns) {
 			go io.Copy(c, c)
 		}
 	}()
-	return e, conns
+	return e
 }

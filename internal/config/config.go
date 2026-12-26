@@ -31,6 +31,9 @@ type Config struct {
 	CertSHA256 string
 	// Client: how many WebSocket connections to use at once. 0 means 1.
 	Connections int
+	// Client: how many more connections to try for each one in use, to find a faster
+	// path. 0 means none.
+	TryPaths int
 	// Server: Listen accepts HTTPS, with Cert and Key, over H2 (TCP) and H3 (UDP).
 	// ProxyListen accepts cleartext HTTP from a reverse proxy.
 	Listen, ProxyListen, Path, Cert, Key string
@@ -149,6 +152,11 @@ func (c *Config) set(k, v string) (err error) {
 		c.Connections, err = strconv.Atoi(v)
 		if err == nil && (c.Connections < 1 || c.Connections > 8) {
 			err = errors.New("must be from 1 to 8")
+		}
+	case "trypaths":
+		c.TryPaths, err = strconv.Atoi(v)
+		if err == nil && c.TryPaths != 0 && (c.TryPaths < 9 || c.TryPaths > 32) {
+			err = errors.New("must be 0, or from 9 to 32")
 		}
 	case "listen":
 		c.Listen = v

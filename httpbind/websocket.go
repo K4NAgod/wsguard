@@ -33,10 +33,11 @@ func init() { xconnect.Restore() }
 const batchProtocol = "batch"
 
 // laneProtocol is batchProtocol with a server that knows about lanes. The header has
-// the lane's ID.
+// the lane's ID. A connection takes the lane over with its first datagram, which can
+// be empty.
 const (
-	laneProtocol = "lanes"
-	laneHeader   = "Wsguard-Lane"
+	laneProtocol = "lanes2"
+	laneHeader   = "Wsguard-Lane-Id"
 )
 
 var errNoLanes = errors.New("the server does not support several connections")
@@ -135,9 +136,7 @@ func (l *wsLink) recv(ctx context.Context) (datagram, error) {
 			if n > l.in.Len() {
 				return datagram{}, errMalformedBatch
 			}
-			if n > 0 {
-				return copyDatagram(l.in.Next(n)), nil
-			}
+			return copyDatagram(l.in.Next(n)), nil
 		}
 		typ, r, err := l.ws.Reader(ctx)
 		if err != nil {

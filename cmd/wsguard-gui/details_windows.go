@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/K4NAgod/wsguard/httpbind"
 	"github.com/K4NAgod/wsguard/internal/config"
 	"github.com/tailscale/walk"
 	. "github.com/tailscale/walk/declarative"
@@ -119,12 +118,8 @@ func (w *window) buildDetails(name, text string, err error) {
 	iface.add("公钥", publicKey(text))
 	iface.add("地址", join(cfg.Addresses))
 	iface.add("DNS 服务器", join(cfg.DNS))
-	if err == nil {
-		mtu := cfg.MTU
-		if mtu == 0 {
-			mtu = httpbind.MTU
-		}
-		iface.add("MTU", strconv.Itoa(mtu))
+	if cfg.MTU > 0 {
+		iface.add("MTU", strconv.Itoa(cfg.MTU))
 	}
 	if cfg.Connections > 1 {
 		iface.add("连接数", strconv.Itoa(cfg.Connections))

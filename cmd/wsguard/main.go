@@ -190,7 +190,8 @@ func up(ctx context.Context, file string, verbose bool, started func()) error {
 // run brings a tunnel up on dev, calls ready, and serves until ctx is done. It
 // closes dev.
 func run(ctx context.Context, cfg *config.Config, opts httpbind.Options, dev tun.Device, logger *device.Logger, ready func() error) error {
-	opts.Token, opts.Logf, opts.Connections = cfg.Token, log.Printf, cfg.Connections
+	opts.Token, opts.Logf = cfg.Token, log.Printf
+	opts.Connections, opts.TryPaths = cfg.Connections, cfg.TryPaths
 	if cfg.CertSHA256 != "" {
 		var err error
 		if opts.TLSConfig, err = selfcert.PinnedConfig(cfg.CertSHA256); err != nil {

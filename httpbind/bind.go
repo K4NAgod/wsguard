@@ -12,7 +12,7 @@
 // while on h2 it keeps probing h3 and moves over once that works. h3:// and h2://
 // endpoints force a mode. wss:// skips the HTTP/2 attempt.
 //
-// Four properties shape the code:
+// Five properties shape the code:
 //
 //   - Send never blocks on the network. Each endpoint has bounded queues that
 //     absorb bursts but drop packets while they stay long, so that TCP inside
@@ -25,6 +25,7 @@
 //     client should send at once, see Options.Connected.
 //   - Several connections can share the load, see lane. A packet lost on one of
 //     them does not hold up what travels on the others.
+//   - A client can look for a faster path through the network, see findPath.
 //   - Switching modes is the same thing as reconnecting, so it is seamless.
 package httpbind
 
@@ -42,6 +43,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/K4NAgod/wsguard/internal/flow"
@@ -98,12 +100,18 @@ type Options struct {
 	// FallbackDelay is how long an https:// endpoint waits for h3 before also
 	// trying h2.
 	FallbackDelay time.Duration
-	// ProbeInterval is how often h3 is retried while on h2.
+	// ProbeInterval is how often h3 is retried while on h2, and how often a faster
+	// path is looked for.
 	ProbeInterval time.Duration
 	// Connections is how many connections a client uses at once for an h2:// or
 	// wss:// endpoint, at most 8, if the server supports it. The default is 1, which
 	// is closest to plain WireGuard. See lane.
 	Connections int
+	// TryPaths is how many more connections, from 9 to 32, a client opens for a
+	// moment for each one in use, to find a faster path for an h2:// or wss://
+	// endpoint. The default is 0, which keeps the path of the first connection. See
+	// findPath.
+	TryPaths int
 	// Logf receives connection state changes.
 	Logf func(format string, args ...any)
 	// Connected is called on clients after every connection to an endpoint, named
@@ -195,6 +203,9 @@ func New(opts Options) *Bind {
 		opts.ProbeInterval = defaultProbeInterval
 	}
 	opts.Connections = min(max(opts.Connections, 1), maxConnections)
+	if opts.TryPaths > 0 {
+		opts.TryPaths = min(max(opts.TryPaths, minTryPaths), maxTryPaths)
+	}
 	if opts.Logf == nil {
 		opts.Logf = func(string, ...any) {}
 	}
@@ -288,6 +299,7 @@ func (b *Bind) Send(bufs [][]byte, cep conn.Endpoint) error {
 	}
 	now := time.Now()
 	for _, p := range bufs {
+		ep.traffic.Add(int64(len(p)))
 		l := lanes[int(flow.Of(p)>>16)%len(lanes)] // the fair queue uses the lower bits
 		d := copyDatagram(p)
 		d.at = now
@@ -351,6 +363,13 @@ func (b *Bind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(g.ctx)
 	defer cancel()
 	defer context.AfterFunc(r.Context(), cancel)()
+	// A client that looks for a faster path opens connections which it may not use.
+	// It uses one from the first datagram on.
+	d, err := l.recv(ctx)
+	if err != nil {
+		l.close()
+		return
+	}
 	addr, _ := netip.ParseAddrPort(r.RemoteAddr)
 	ln := &lane{
 		endpoint:   &endpoint{addr: addr, mode: l.mode()},
@@ -379,6 +398,7 @@ func (b *Bind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+	g.deliver(ctx, d, ln.endpoint)
 	readLoop(ctx, l, g, ln.endpoint) // closes l, which ends a send in progress
 	cancel()
 	<-sender // w must not be used after the handler has returned
@@ -487,16 +507,21 @@ func readLoop(ctx context.Context, l link, g *generation, ep *endpoint) {
 	defer l.close()
 	for {
 		d, err := l.recv(ctx)
-		if err != nil {
+		if err != nil || !g.deliver(ctx, d, ep) {
 			return
 		}
-		d.ep = ep
-		select {
-		case g.recv <- d:
-		case <-ctx.Done():
-			d.free()
-			return
-		}
+	}
+}
+
+func (g *generation) deliver(ctx context.Context, d datagram, ep *endpoint) bool {
+	ep.traffic.Add(int64(d.n))
+	d.ep = ep
+	select {
+	case g.recv <- d:
+		return true
+	case <-ctx.Done():
+		d.free()
+		return false
 	}
 }
 
@@ -511,6 +536,9 @@ type endpoint struct {
 	mu    sync.Mutex
 	lanes []*lane     // those in use; never changed in place
 	gen   *generation // client side: generation whose lanes run
+
+	traffic atomic.Int64 // bytes in both directions
+	probing sync.Mutex   // client side: its lanes look for paths one at a time
 }
 
 // lane is one of the HTTP connections of an endpoint. Each works as if it were the
@@ -520,7 +548,8 @@ type endpoint struct {
 //
 // The client's first lane is always in use, the others while they are connected. The
 // client tells the server an ID for itself and the lane, so that one that reconnects
-// takes the place of the old one.
+// takes the place of the old one. That one stays open for a while, since what is on
+// its way there would be lost.
 type lane struct {
 	*endpoint
 	label string // client side: for log messages
@@ -545,7 +574,7 @@ func (e *endpoint) attach(l *lane) {
 		if o.id != l.id {
 			lanes = append(lanes, o)
 		} else {
-			o.cancel()
+			time.AfterFunc(retireDelay, o.cancel)
 		}
 	}
 	e.lanes = lanes
@@ -583,8 +612,8 @@ func (e *endpoint) ensureClient(b *Bind, g *generation) {
 	if e.gen != g {
 		e.gen = g
 		n := b.opts.Connections
-		if n > 1 && e.mode != modeH2 && e.mode != modeH1 {
-			b.opts.Logf("%s: using one connection; only h2:// and wss:// can have more", e.name)
+		if (n > 1 || b.opts.TryPaths > 0) && e.mode != modeH2 && e.mode != modeH1 {
+			b.opts.Logf("%s: ignoring Connections and TryPaths, which need h2:// or wss://", e.name)
 			n = 1
 		}
 		client := rand.Text()

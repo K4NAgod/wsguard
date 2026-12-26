@@ -68,15 +68,18 @@ func (e *lane) runClient(b *Bind, g *generation) {
 	}
 }
 
-// runSession uses l, and in auto mode any h3 link that can replace it, until the
+// runSession uses l, and whatever better link is found to replace it, until the
 // connection is lost. It reports whether h3 was unavailable at the end.
 func (e *lane) runSession(b *Bind, g *generation, l link, pending *attempt) (h3Down bool) {
 	cur := e.start(g, l)
 	defer func() { cur.cancel() }()
-	var upgrade <-chan link // yields an h3 link while cur is an h2 fallback
+	better := b.findPath(g, e, cur, 0)
 	if e.mode == modeAuto && l.mode() != modeH3 {
 		h3Down = true
-		upgrade = b.probeH3(cur.ctx, e, pending)
+		better = b.probeH3(g, e, cur, pending)
+	}
+	if err := e.takeOver(cur); err != nil {
+		return h3Down
 	}
 	if b.opts.Connected != nil && e.first {
 		// A handshake from before would make the server ignore the new one, as
@@ -89,11 +92,14 @@ func (e *lane) runSession(b *Bind, g *generation, l link, pending *attempt) (h3D
 		select {
 		case <-cur.ctx.Done():
 			return h3Down
-		case l := <-upgrade:
-			b.opts.Logf("%s: moved from %s to %s", e.name, cur.mode(), l.mode())
+		case s := <-better:
+			if s.mode() != cur.mode() {
+				b.opts.Logf("%s: moved from %s to %s", e.label, cur.mode(), s.mode())
+			}
 			time.AfterFunc(retireDelay, cur.cancel)
-			cur, upgrade, h3Down = e.start(g, l), nil, false
-			if b.opts.Connected != nil {
+			cur, better, h3Down = s, b.findPath(g, e, s, b.opts.ProbeInterval), false
+			err = e.takeOver(cur)
+			if b.opts.Connected != nil && e.first {
 				b.opts.Connected(e.name, true)
 			}
 		case d := <-e.control:
@@ -105,6 +111,15 @@ func (e *lane) runSession(b *Bind, g *generation, l link, pending *attempt) (h3D
 			return h3Down
 		}
 	}
+}
+
+// takeOver makes the server use s for this lane. Without an ID, WireGuard's own
+// messages do that.
+func (e *lane) takeOver(s *session) error {
+	if e.id == "" {
+		return nil
+	}
+	return e.sendQueued(s.ctx, s, copyDatagram(nil))
 }
 
 func (e *lane) discardControl() {
@@ -241,10 +256,11 @@ func (b *Bind) connect(ctx context.Context, e *lane, h3Down bool) (link, *attemp
 	}
 }
 
-// probeH3 tries h3 until it works or ctx, the h2 session's context, is done.
-// pending is an attempt already under way, or nil.
-func (b *Bind) probeH3(ctx context.Context, e *lane, pending *attempt) <-chan link {
-	out := make(chan link)
+// probeH3 tries h3 until it works or cur, the h2 session, has ended. pending is an
+// attempt already under way, or nil.
+func (b *Bind) probeH3(g *generation, e *lane, cur *session, pending *attempt) <-chan *session {
+	out := make(chan *session)
+	ctx := cur.ctx
 	go func() {
 		a := pending
 		for {
@@ -268,10 +284,11 @@ func (b *Bind) probeH3(ctx context.Context, e *lane, pending *attempt) <-chan li
 			if r.err != nil {
 				continue
 			}
+			s := e.start(g, r.link)
 			select {
-			case out <- r.link:
+			case out <- s:
 			case <-ctx.Done():
-				r.link.close()
+				s.cancel()
 			}
 			return
 		}

@@ -215,7 +215,7 @@ func TestBatchedMessages(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, want := range [][]byte{[]byte("ab"), []byte("c"), big} {
+	for _, want := range [][]byte{{}, []byte("ab"), []byte("c"), big} {
 		if got, _ := recv(); !bytes.Equal(got, want) {
 			t.Errorf("got %d bytes, want %d", len(got), len(want))
 		}
